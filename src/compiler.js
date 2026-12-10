@@ -1,15 +1,19 @@
 // English rule text → exact compiled rule.
 //  - Outcome (decision / reason / freeze / stop) is parsed deterministically from the fixed outcome words.
-//  - Condition is compiled by Claude, with N-way consensus, grounding checks and a text-keyed cache.
+//  - Condition is compiled by an LLM via OpenRouter, with N-way consensus, grounding checks and a text-keyed cache.
 import './env.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import Anthropic from '@anthropic-ai/sdk';
 import { SYSTEM_PROMPT } from './prompt.js';
 import { collectFacts } from './evaluator.js';
 import { isEchoedFact } from './features.js';
 
-const MODEL = process.env.LLM_MODEL || 'claude-opus-5-5';
+const OPENROUTER_KEY = process.env.OPEN_ROUTER_API_KEY || process.env.OPENROUTER_API_KEY || '';
+export const PROVIDER = 'openrouter';
+export const MODEL = process.env.LLM_MODEL || 'anthropic/claude-haiku-5.5';
+// OpenRouter tries these in order if the primary model errors or is rate-limited.
+const FALLBACK_MODELS = (process.env.LLM_FALLBACK_MODELS ?? 'anthropic/claude-sonnet-5.5,anthropic/claude-opus-5.5')
+  .split(',').map((s) => s.trim()).filter((s) => s && s !== MODEL);
 const EFFORT = process.env.LLM_EFFORT || 'low';
 const CONSENSUS = Math.max(1, Number(process.env.LLM_CONSENSUS || 2));
 const CALL_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 12000);
@@ -30,6 +34,7 @@ const inflight = new Map(); // normText -> Promise<compiled|null>
 const normText = (t) => String(t).trim().replace(/\s+/g, ' ');
 
 function loadDiskCache() {
+  if (CACHE_FILE.endsWith('off')) return;
   try {
     const raw = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
     for (const [k, v] of Object.entries(raw)) memCache.set(k, v);
@@ -41,6 +46,7 @@ function loadDiskCache() {
 let saveTimer = null;
 const diskKeys = new Set();
 function persist(key) {
+  if (CACHE_FILE.endsWith('off')) return;
   diskKeys.add(key);
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
@@ -169,16 +175,6 @@ function canonical(x) {
 }
 
 // ---------------------------------------------------------------- LLM
-let client = null;
-let useFallbacks = true;
-let useEffort = true;
-function getClient() {
-  if (client) return client;
-  if (!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_AUTH_TOKEN) return null;
-  client = new Anthropic({ maxRetries: 1, timeout: CALL_TIMEOUT_MS });
-  return client;
-}
-
 let active = 0;
 const waiters = [];
 async function withSlot(fn) {
@@ -200,40 +196,75 @@ function extractJson(txt) {
   return JSON.parse(txt.slice(s, e + 1));
 }
 
-async function callModel(text) {
-  const c = getClient();
-  if (!c) throw new Error('no API key');
-  const params = {
-    model: MODEL,
-    max_tokens: 8000,
-    system: [{ type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
-    messages: [{ role: 'user', content: `Rule text:\n${text}\n\nReturn only the JSON object.` }],
-  };
-  if (useEffort) params.output_config = { effort: EFFORT };
+let testModel = null;
+/** Tests only: replace the model call with fn(text) → raw compiled JSON. */
+export function setTestModel(fn) {
+  testModel = fn;
+}
 
-  let resp;
+const userMessage = (text) => `Rule text:\n${text}\n\nReturn only the JSON object.`;
+
+// Spend tracking (OpenRouter reports cost per call).
+export const llmStats = { calls: 0, failures: 0, costUsd: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, totalMs: 0 };
+
+async function callOpenRouter(text, attempt = 0) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), CALL_TIMEOUT_MS);
+  const started = Date.now();
   try {
-    resp = useFallbacks
-      ? await c.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
-      : await c.messages.create(params);
+    const body = {
+      model: MODEL,
+      ...(FALLBACK_MODELS.length ? { models: [MODEL, ...FALLBACK_MODELS] } : {}),
+      max_tokens: 8000,
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }] },
+        { role: 'user', content: userMessage(text) },
+      ],
+      reasoning: { effort: EFFORT },
+      usage: { include: true },
+    };
+    const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      signal: ctl.signal,
+      headers: { Authorization: `Bearer ${OPENROUTER_KEY}`, 'Content-Type': 'application/json', 'X-Title': 'night-watch' },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.error) {
+      const msg = `openrouter ${r.status}: ${JSON.stringify(j.error || j).slice(0, 300)}`;
+      const retryable = r.status === 429 || r.status >= 500 || (j.error && (j.error.code === 429 || j.error.code >= 500));
+      if (retryable && attempt === 0) {
+        clearTimeout(timer);
+        await new Promise((res) => setTimeout(res, 400));
+        return callOpenRouter(text, 1);
+      }
+      throw new Error(msg);
+    }
+    const u = j.usage || {};
+    llmStats.calls++;
+    llmStats.costUsd += Number(u.cost || 0);
+    llmStats.promptTokens += u.prompt_tokens || 0;
+    llmStats.cachedTokens += u.prompt_tokens_details?.cached_tokens || 0;
+    llmStats.completionTokens += u.completion_tokens || 0;
+    llmStats.totalMs += Date.now() - started;
+    const choice = j.choices?.[0];
+    if (choice?.finish_reason === 'refusal' || choice?.native_finish_reason === 'refusal') throw new Error('model refused');
+    let content = choice?.message?.content ?? '';
+    if (Array.isArray(content)) content = content.map((p) => p.text || '').join('');
+    return extractJson(content);
   } catch (e) {
-    if (!(e instanceof Anthropic.BadRequestError)) throw e;
-    // Degrade gracefully if this model/account rejects an optional parameter.
-    if (useFallbacks) {
-      useFallbacks = false;
-      log('server-side fallbacks rejected; continuing without them:', e.message);
-      return callModel(text);
-    }
-    if (useEffort) {
-      useEffort = false;
-      log('effort rejected; continuing without it:', e.message);
-      return callModel(text);
-    }
+    llmStats.failures++;
+    if (e.name === 'AbortError') throw new Error(`openrouter timeout after ${CALL_TIMEOUT_MS} ms`);
     throw e;
+  } finally {
+    clearTimeout(timer);
   }
-  if (resp.stop_reason === 'refusal') throw new Error('model refused');
-  const out = resp.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
-  return extractJson(out);
+}
+
+async function callModel(text) {
+  if (testModel) return testModel(text);
+  if (!OPENROUTER_KEY) throw new Error('OPEN_ROUTER_API_KEY is not set');
+  return callOpenRouter(text);
 }
 
 /** One model call → validated compiled rule (outcome merged with the deterministic parse). */
@@ -326,41 +357,63 @@ function cmpCodePoints(a, b) {
   return A.length - B.length;
 }
 
+const enabledRules = (ruleset) =>
+  (ruleset && Array.isArray(ruleset.rules) ? ruleset.rules : []).filter((r) => r && r.enabled === true && typeof r.text === 'string');
+
+/** Start compiling a ruleset's texts early (e.g. a RULES_UPDATE still waiting for its turn). */
+export function prefetchRuleset(ruleset) {
+  for (const r of enabledRules(ruleset)) compileText(r.text);
+}
+
 /**
- * Compile a whole ruleset. Never throws: a rule that cannot be compiled is kept but never matches.
- * Returns { version, default, rules: [...sorted enabled rules], echoFacts: [...] }.
+ * Compile a whole ruleset into a *live* object, returned immediately:
+ *   { version, default, rules, echoFacts, done, ready }
+ * Each rule switches to ok=true as soon as its compile finishes, so a slow compile never
+ * downgrades the rest of the night: events evaluated before it finishes skip only that rule.
+ * Never throws; a rule that cannot be compiled never matches.
  */
-export async function compileRuleset(ruleset) {
+export function compileRuleset(ruleset) {
   const rs = ruleset && typeof ruleset === 'object' ? ruleset : {};
   const def = rs.default && typeof rs.default === 'object' ? rs.default : { decision: 'APPROVE', reason: 'NONE' };
-  const list = Array.isArray(rs.rules) ? rs.rules : [];
-  const enabled = list.filter((r) => r && r.enabled === true && typeof r.text === 'string');
+  const rules = enabledRules(rs).map((r) => ({
+    id: String(r.id),
+    priority: Number.isFinite(r.priority) ? r.priority : 0,
+    text: r.text,
+    ok: false,
+    when: { any: [] },
+    decision: 'APPROVE',
+    reason: 'NONE',
+    freeze: false,
+    stop: false,
+  }));
+  rules.sort((a, b) => a.priority - b.priority || cmpCodePoints(a.id, b.id));
 
-  const compiled = await Promise.all(
-    enabled.map(async (r) => {
-      const c = await compileText(r.text);
-      if (!c) log(`RULE NOT COMPILED: ${r.id}`);
-      return {
-        id: String(r.id),
-        priority: Number.isFinite(r.priority) ? r.priority : 0,
-        ok: !!c,
-        when: c?.when ?? { any: [] },
-        decision: c?.decision ?? 'APPROVE',
-        reason: c?.reason ?? 'NONE',
-        freeze: c?.freeze ?? false,
-        stop: c?.stop ?? false,
-      };
-    }),
-  );
-  compiled.sort((a, b) => a.priority - b.priority || cmpCodePoints(a.id, b.id));
-
-  const echo = new Set();
-  for (const r of compiled) for (const f of collectFacts(r.when)) if (isEchoedFact(f)) echo.add(f);
-
-  return {
+  const live = {
     version: rs.version,
     default: { decision: def.decision || 'APPROVE', reason: def.reason || 'NONE' },
-    rules: compiled,
-    echoFacts: [...echo],
+    rules,
+    echoFacts: [],
+    done: rules.length === 0,
+    ready: null,
   };
+  const refreshEcho = () => {
+    const echo = new Set();
+    for (const r of rules) if (r.ok) for (const f of collectFacts(r.when)) if (isEchoedFact(f)) echo.add(f);
+    live.echoFacts = [...echo];
+  };
+  live.ready = Promise.all(
+    rules.map(async (r) => {
+      const c = await compileText(r.text);
+      if (!c) {
+        log(`RULE NOT COMPILED: ${r.id} (${rs.version})`);
+        return;
+      }
+      Object.assign(r, { ok: true, when: c.when, decision: c.decision, reason: c.reason, freeze: c.freeze, stop: c.stop });
+      refreshEcho();
+    }),
+  ).then(() => {
+    live.done = true;
+    return live;
+  });
+  return live;
 }

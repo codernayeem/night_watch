@@ -3,6 +3,7 @@
 //        BASE_URL=https://... node test/replay.js ... (deployed server)
 import fs from 'node:fs';
 import path from 'node:path';
+import './no-disk-cache.js';
 import { createServer } from '../src/server.js';
 
 const files = process.argv.slice(2).length

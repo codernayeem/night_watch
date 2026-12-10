@@ -109,6 +109,8 @@ export function validateEvent(ev) {
     if (typeof type !== 'string') throw new Invalid('INVALID_FIELD');
     ts(ev, 'ts');
     ts(ev, 'received_at');
+    // received_at is "never earlier than ts": earlier is an impossible value.
+    if (parseTs(ev.received_at) < parseTs(ev.ts)) throw new Invalid('INVALID_FIELD');
     if (!EVENT_TYPES.has(type)) throw new Invalid('UNKNOWN_TYPE');
 
     switch (type) {

@@ -12,8 +12,8 @@ It keeps per-night state (balances, holds, freezes, history), orders events by `
 ## Run
 
 ```bash
-npm install
-cp .env.example .env      # put ANTHROPIC_API_KEY in .env
+npm install               # no runtime dependencies
+cp .env.example .env      # put OPEN_ROUTER_API_KEY in .env
 npm start                 # listens on $PORT (default 8080)
 ```
 
@@ -34,14 +34,15 @@ node test/compile-eval.js         # LLM compiler accuracy on desk-style texts (n
 The service must stay up for the full 48-hour window, so use an always-on host. Free tiers that sleep won't work.
 
 - **Run exactly one instance / one process.** All state is in memory.
-- Set `ANTHROPIC_API_KEY` in the host's environment or secrets. Never commit it.
+- Set `OPEN_ROUTER_API_KEY` in the host's environment or secrets. It is the only required variable. Never commit it.
 - Start command: `npm start`, or use the `Dockerfile`.
 - Health check path: `/health`.
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Claude API key for compiling rules |
-| `LLM_MODEL` | `claude-opus-5-5` | Model used for compiling |
+| `OPEN_ROUTER_API_KEY` | — | **Required.** OpenRouter key used to compile rules |
+| `LLM_MODEL` | `anthropic/claude-haiku-5.5` | OpenRouter model id |
+| `LLM_FALLBACK_MODELS` | `anthropic/claude-sonnet-5.5,anthropic/claude-opus-5.5` | Tried by OpenRouter if the main model errors or is rate-limited |
 | `LLM_EFFORT` | `low` | `low` / `medium` / `high` |
 | `LLM_CONSENSUS` | `2` | Parallel compiles per rule; they must agree, or a third call breaks the tie |
 | `PORT` | `8080` | HTTP port |
@@ -67,7 +68,7 @@ src/prompt.js     compiler system prompt (keyword table + desk conventions)
 
 **Compiler.**
 - The outcome words (decision, reason, freeze, stop) come from a fixed vocabulary, so they are parsed with regexes.
-- The condition is compiled by Claude, with two parallel calls that must agree. A third call breaks a tie.
+- The condition is compiled by an LLM via OpenRouter (Claude Haiku 5.5 by default), with two parallel calls that must agree. A third call breaks a tie.
 - Every number and quoted string must be grounded in the text.
 - Concepts the keyword table does not define are kept as `undefined.*` leaves, which evaluate as missing.
 - Results are cached by rule text, in memory and in `data/compile-cache.json`.

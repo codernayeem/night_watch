@@ -1,7 +1,8 @@
 // Synthetic end-to-end scenarios for the mechanics (no LLM: rules are pre-seeded).
 // Usage: node test/scenarios.js
+import './no-disk-cache.js';
 import { createServer } from '../src/server.js';
-import { seedRule } from '../src/compiler.js';
+import { seedRule, setTestModel } from '../src/compiler.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let base;
@@ -142,6 +143,8 @@ async function scenarioValidation() {
   check('C rail', [r.status, r.body], [400, { error: 'INVALID_FIELD' }]);
   r = await post({ ...good, ts: '2026-12-10 22:05:00' });
   check('C ts', [r.status, r.body], [400, { error: 'INVALID_FIELD' }]);
+  r = await post({ ...good, received_at: T(22, 4) });
+  check('C received_at before ts', [r.status, r.body], [400, { error: 'INVALID_FIELD' }]);
   const { geo, ...noGeo } = good; // eslint-disable-line no-unused-vars
   r = await post(noGeo);
   check('C missing', [r.status, r.body], [400, { error: 'MISSING_FIELD' }]);
@@ -224,12 +227,41 @@ async function scenarioRuleEngine() {
   check('E facts', r.body.facts, { 'counterparty.is_new': true });
 }
 
+// ------------------------------------------------------------------ F: slow compiles (fake model)
+async function scenarioSlowCompile() {
+  const sid = `F-${Date.now()}`;
+  const fake = {
+    'SLOW1: hold if amount is 500 or more, keep checking the rest': [1000, { when: { fact: 'event.amount', op: 'gte', value: 500 }, decision: 'HOLD', reason: 'MULE_ACTIVITY', freeze: false, stop: false }],
+    'SLOW9: decline if amount is 700 or more, and don\'t check any further rules': [9000, { when: { fact: 'event.amount', op: 'gte', value: 700 }, decision: 'DECLINE', reason: 'CARD_TESTING', freeze: false, stop: true }],
+  };
+  setTestModel(async (text) => {
+    const [ms, out] = fake[text];
+    await sleep(ms);
+    return out;
+  });
+  const slowRule = (id, text) => ({ id, priority: 1, enabled: true, text });
+  let r = await post(start(sid, [{ account_id: 'A-1', customer_id: 'C-1', balance: 100000 }], [slowRule('R-S1', Object.keys(fake)[0])]));
+  check('F start waits for compile', r.ms >= 900 && r.ms < 3000, true);
+  r = await post(transfer(sid, 2, T(22, 1), 'A-1', 'C-1', 600, 'X-1'));
+  check('F rule live after start', [r.body.decision, r.body.matched_rules], ['HOLD', ['R-S1']]);
+
+  const upd = env(sid, 3, 'RULES_UPDATE', T(22, 2), { rules: { version: 'T-2', default: { decision: 'APPROVE', reason: 'NONE' }, rules: [slowRule('R-S9', Object.keys(fake)[1])] } });
+  const [ru, r4] = await Promise.all([post(upd), sleep(50).then(() => post(transfer(sid, 4, T(22, 3), 'A-1', 'C-1', 800, 'X-1')))]);
+  check('F update replies within budget', [ru.status, ru.ms < 7500], [200, true]);
+  check('F event during slow compile answers in time', [r4.body.decision, r4.body.matched_rules, r4.ms < 7500], ['APPROVE', [], true]);
+  await sleep(3500);
+  r = await post(transfer(sid, 5, T(22, 4), 'A-1', 'C-1', 800, 'X-1'));
+  check('F rule live once compiled', [r.body.decision, r.body.matched_rules], ['DECLINE', ['R-S9']]);
+  setTestModel(null);
+}
+
 async function main() {
   const server = createServer();
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
   // run concurrently: also exercises isolation
   await Promise.all([scenarioLedger(), scenarioSequencing(), scenarioValidation(), scenarioFeatures(), scenarioRuleEngine()]);
+  await scenarioSlowCompile();
   server.close();
   console.log(`scenarios: ${pass} passed, ${fails.length} failed`);
   for (const f of fails) console.log('  FAIL', f);

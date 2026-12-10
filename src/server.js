@@ -4,6 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { handleEvent, sessionCount } from './engine.js';
+import { PROVIDER, MODEL, llmStats } from './compiler.js';
 
 const MAX_BODY = 2 * 1024 * 1024;
 
@@ -31,7 +32,8 @@ function readBody(req) {
 
 export function createServer() {
   return http.createServer(async (req, res) => {
-    const url = (req.url || '/').split('?')[0];
+    // Tolerate trailing slashes: /health/ and /decide/ work like /health and /decide.
+    const url = (req.url || '/').split('?')[0].replace(/\/+$/, '') || '/';
     try {
       if (url === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
         return send(res, 200, { status: 'ok' });
@@ -54,7 +56,7 @@ export function createServer() {
         return send(res, out.status, out.body);
       }
       if (url === '/' && req.method === 'GET') {
-        return send(res, 200, { service: 'night-watch', sessions: sessionCount() });
+        return send(res, 200, { service: 'night-watch', sessions: sessionCount(), llm: { provider: PROVIDER, model: MODEL, ...llmStats } });
       }
       return send(res, 404, { error: 'NOT_FOUND' });
     } catch (e) {
@@ -70,6 +72,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(proces
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
   server.listen(port, '0.0.0.0', () => {
-    console.log(`night-watch listening on :${port} (model ${process.env.LLM_MODEL || 'claude-opus-5-5'}, api key ${process.env.ANTHROPIC_API_KEY ? 'set' : 'NOT set'})`);
+    console.log(`night-watch listening on :${port} (llm provider ${PROVIDER}, model ${MODEL})`);
   });
 }

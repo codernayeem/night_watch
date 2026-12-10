@@ -1,8 +1,8 @@
-// Measures the LLM compiler on desk-style texts with known answers. Needs ANTHROPIC_API_KEY.
+// Measures the LLM compiler on desk-style texts with known answers. Needs OPEN_ROUTER_API_KEY.
 // Usage: node test/compile-eval.js            (all cases)
 //        node test/compile-eval.js 3 7        (only case numbers 3 and 7)
 import '../src/env.js';
-import { compileUncached } from '../src/compiler.js';
+import { compileUncached, llmStats, MODEL, PROVIDER } from '../src/compiler.js';
 
 const L = (fact, op, value) => ({ fact, op, value });
 const out = (decision, reason, freeze, stop) => ({ decision, reason, freeze, stop });
@@ -78,5 +78,6 @@ for (const { n, when, outcome, res, ms } of results) {
     console.log('   got     :', JSON.stringify(got));
   }
 }
-console.log(`\n${good}/${picked.length} correct, wall ${Date.now() - t0} ms`);
+console.log(`\n${good}/${picked.length} correct, wall ${Date.now() - t0} ms | ${PROVIDER} ${MODEL}`);
+console.log('llm stats:', JSON.stringify({ ...llmStats, costUsd: +llmStats.costUsd.toFixed(4), avgMs: Math.round(llmStats.totalMs / Math.max(1, llmStats.calls)) }));
 process.exit(good === picked.length ? 0 : 1);

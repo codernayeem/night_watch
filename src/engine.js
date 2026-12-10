@@ -1,17 +1,17 @@
 // Sessions, sequencing (order / duplicates / gaps) and the bank's decision pipeline.
 import { validateEvent } from './validate.js';
 import { parseTs, dhakaHourBucket } from './time.js';
-import { compileRuleset } from './compiler.js';
+import { compileRuleset, prefetchRuleset } from './compiler.js';
 import { evalCond } from './evaluator.js';
 import { makeFactResolver, MONEY_IN, MONEY_OUT } from './features.js';
 
 const COMPILE_WAIT_MS = Number(process.env.COMPILE_WAIT_MS || 6500); // how long START/UPDATE replies wait for the compile
-const START_COMPILE_DEADLINE_MS = Number(process.env.START_COMPILE_DEADLINE_MS || 14000);
-const UPDATE_COMPILE_DEADLINE_MS = Number(process.env.UPDATE_COMPILE_DEADLINE_MS || 7000);
+// A money event waits for a still-running compile at most until this long after it arrived.
+const EVENT_BUDGET_MS = Number(process.env.EVENT_BUDGET_MS || 6500);
 const SESSION_IDLE_EVICT_MS = Number(process.env.SESSION_IDLE_EVICT_MS || 3 * 3600 * 1000);
 
 const SEVERITY = { APPROVE: 0, HOLD: 1, DECLINE: 2 };
-const EMPTY_RULESET = { default: { decision: 'APPROVE', reason: 'NONE' }, rules: [], echoFacts: [] };
+const EMPTY_RULESET = { default: { decision: 'APPROVE', reason: 'NONE' }, rules: [], echoFacts: [], done: true, ready: Promise.resolve() };
 
 const log = (...a) => console.log(new Date().toISOString(), '[engine]', ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -74,7 +74,7 @@ export class Session {
     this.holds = new Map(); // seq -> { acct, amount, internalTo, open }
     this.holdsPerHour = new Map();
     this.fraudPayees = new Set();
-    this.ruleset = Promise.resolve(EMPTY_RULESET);
+    this.ruleset = EMPTY_RULESET; // live ruleset (see compileRuleset)
     this.draining = false;
     this.gapTimer = null;
     this.gapTimerSeq = null;
@@ -98,10 +98,12 @@ export class Session {
     const promise = new Promise((r) => {
       resolve = r;
     });
-    const rec = { ev, key, resolve, promise: null, wait: null };
+    const rec = { ev, key, resolve, promise: null, wait: null, arrivedAt: Date.now() };
+    // Start compiling a rules update right away, even if it has to wait for its turn.
+    if (ev.type === 'RULES_UPDATE') prefetchRuleset(ev.rules);
     // The first delivery's reply waits for the compile (bounded); duplicates answer immediately.
     rec.promise = promise.then(async (res) => {
-      if (rec.wait) await withDeadline(rec.wait, COMPILE_WAIT_MS, null);
+      if (rec.wait) await withDeadline(rec.wait, Math.max(0, rec.arrivedAt + COMPILE_WAIT_MS - Date.now()), null);
       return res;
     });
     const dupPromise = promise;
@@ -119,7 +121,7 @@ export class Session {
         if (!p) break;
         let out;
         try {
-          out = await this.process(p.ev);
+          out = await this.process(p.ev, p.arrivedAt);
         } catch (e) {
           log(`session ${this.id} seq ${p.ev.seq} crashed:`, e.stack || e.message);
           out = { res: ok(ack()) };
@@ -164,19 +166,19 @@ export class Session {
   }
 
   /** Process the event whose turn it is. Returns { res, wait? }. */
-  async process(ev) {
+  async process(ev, arrivedAt = Date.now()) {
     const t = parseTs(ev.ts);
     let res;
     let wait = null;
     switch (ev.type) {
       case 'SESSION_START':
-        this.ruleset = withDeadline(compileRuleset(ev.config.rules), START_COMPILE_DEADLINE_MS, null).then((r) => r || this.timeoutRuleset(ev.config.rules));
-        wait = this.ruleset;
+        this.ruleset = compileRuleset(ev.config.rules);
+        wait = this.ruleset.ready;
         res = ok(ack());
         break;
       case 'RULES_UPDATE':
-        this.ruleset = withDeadline(compileRuleset(ev.rules), UPDATE_COMPILE_DEADLINE_MS, null).then((r) => r || this.timeoutRuleset(ev.rules));
-        wait = this.ruleset;
+        this.ruleset = compileRuleset(ev.rules);
+        wait = this.ruleset.ready;
         res = ok(ack());
         break;
       case 'ANALYST_VERDICT':
@@ -185,18 +187,13 @@ export class Session {
         break;
       default:
         if (MONEY_IN.has(ev.type)) res = ok(this.moneyIn(ev));
-        else if (MONEY_OUT.has(ev.type)) res = ok(await this.moneyOut(ev, t));
+        else if (MONEY_OUT.has(ev.type)) res = ok(await this.moneyOut(ev, t, arrivedAt));
         else res = ok(ack());
     }
     const rec = { e: ev, t };
     this.history.push(rec);
     this.bySeq.set(ev.seq, rec);
     return { res, wait };
-  }
-
-  timeoutRuleset(rs) {
-    log(`session ${this.id}: ruleset ${rs?.version} compile deadline hit; using default only`);
-    return { ...EMPTY_RULESET, default: rs?.default || EMPTY_RULESET.default };
   }
 
   applyVerdict(ev) {
@@ -231,7 +228,7 @@ export class Session {
     };
   }
 
-  async moneyOut(ev, t) {
+  async moneyOut(ev, t, arrivedAt) {
     const acct = ev.account_id;
     const amt = ev.amount;
     const avail = this.available.get(acct);
@@ -249,7 +246,12 @@ export class Session {
       };
     }
 
-    const rs = await this.ruleset;
+    const rs = this.ruleset;
+    if (!rs.done) {
+      const budget = Math.max(0, arrivedAt + EVENT_BUDGET_MS - Date.now());
+      await withDeadline(rs.ready, budget, null);
+      if (!rs.done) log(`session ${this.id} seq ${ev.seq}: evaluated before ruleset ${rs.version} finished compiling`);
+    }
     const ctx = { ev, t, history: this.history, session: this, available: avail };
     const get = makeFactResolver(ctx);
 
