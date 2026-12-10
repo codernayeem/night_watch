@@ -30,6 +30,8 @@ const log = (...a) => console.log(new Date().toISOString(), '[compiler]', ...a);
 // ---------------------------------------------------------------- cache
 const memCache = new Map(); // normText -> compiled {when, decision, reason, freeze, stop}
 const inflight = new Map(); // normText -> Promise<compiled|null>
+const failures = new Map(); // normText -> { count, last_error, at }
+const confidence = new Map(); // normText -> true when consensus/grounding agreed
 
 const normText = (t) => String(t).trim().replace(/\s+/g, ' ');
 
@@ -323,6 +325,20 @@ async function compileFresh(text) {
   return { compiled: chosen, confident: confident && grounded(text, chosen) };
 }
 
+function noteFailure(key, msg) {
+  const f = failures.get(key) || { count: 0 };
+  failures.set(key, { count: f.count + 1, last_error: String(msg).slice(0, 300), at: new Date().toISOString() });
+}
+
+/** Debug view of everything the compiler has seen. */
+export function debugRules() {
+  return {
+    compiled: [...memCache.entries()].map(([text, compiled]) => ({ text, compiled, confident: confidence.get(text) ?? null })),
+    in_flight: [...inflight.keys()],
+    failed: [...failures.entries()].map(([text, f]) => ({ text, ...f })),
+  };
+}
+
 /** Compile without any cache (for the eval script). */
 export function compileUncached(text) {
   return compileFresh(normText(text));
@@ -336,12 +352,18 @@ export function compileText(text) {
   const p = (async () => {
     try {
       const res = await compileFresh(key);
-      if (!res) return null;
+      if (!res) {
+        noteFailure(key, 'no valid compile');
+        return null;
+      }
       memCache.set(key, res.compiled);
+      confidence.set(key, res.confident);
+      failures.delete(key);
       if (res.confident) persist(key);
       return res.compiled;
     } catch (e) {
       log('compile failed:', e.message);
+      noteFailure(key, e.message);
       return null;
     } finally {
       inflight.delete(key);

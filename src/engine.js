@@ -81,6 +81,38 @@ export class Session {
     this.lastActive = Date.now();
   }
 
+  summary() {
+    return {
+      session_id: this.id,
+      next_seq: this.nextSeq,
+      processed: this.responses.size,
+      buffered: [...this.pending.keys()].sort((a, b) => a - b),
+      ruleset: this.ruleset.version ?? null,
+      ruleset_compiling: !this.ruleset.done,
+      idle_s: Math.round((Date.now() - this.lastActive) / 1000),
+    };
+  }
+
+  detail(recent) {
+    const seqs = [...this.responses.keys()].sort((a, b) => a - b).slice(-recent);
+    return {
+      ...this.summary(),
+      gap_timeout_ms: this.gapMs,
+      hold_capacity_per_hour: this.holdCap,
+      balances: Object.fromEntries(this.available),
+      frozen: [...this.frozen],
+      holds: Object.fromEntries([...this.holds].map(([seq, h]) => [seq, h])),
+      holds_per_hour: Object.fromEntries(this.holdsPerHour),
+      fraud_payees: [...this.fraudPayees],
+      rules: this.ruleset.rules.map((r) => ({ id: r.id, priority: r.priority, ok: r.ok, when: r.when, decision: r.decision, reason: r.reason, freeze: r.freeze, stop: r.stop, text: r.text })),
+      default: this.ruleset.default,
+      recent: seqs.map((seq) => {
+        const rec = this.bySeq.get(seq);
+        return { seq, type: rec?.e.type ?? null, ts: rec?.e.ts ?? null, status: this.responses.get(seq).res.status, body: this.responses.get(seq).res.body };
+      }),
+    };
+  }
+
   /** Accept one valid delivery; resolves with the HTTP reply once its turn has been processed. */
   async submit(ev) {
     this.lastActive = Date.now();
@@ -339,6 +371,17 @@ export async function handleEvent(ev) {
     }
   }
   return s.submit(ev);
+}
+
+/** Debug: one-line summary of every session. */
+export function debugSessions() {
+  return [...sessions.values()].map((s) => s.summary());
+}
+
+/** Debug: full state of one session (null if unknown). */
+export function debugSession(id, recent = 30) {
+  const s = sessions.get(id);
+  return s ? s.detail(recent) : null;
 }
 
 export function sessionCount() {

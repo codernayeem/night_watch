@@ -2,9 +2,10 @@
 import './env.js';
 import http from 'node:http';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { handleEvent, sessionCount } from './engine.js';
-import { PROVIDER, MODEL, FALLBACK_MODELS, llmStats, cacheSize } from './compiler.js';
+import { handleEvent, sessionCount, debugSessions, debugSession } from './engine.js';
+import { PROVIDER, MODEL, FALLBACK_MODELS, llmStats, cacheSize, debugRules, compileText, parseOutcome } from './compiler.js';
 import { VERSION, COMMIT, STARTED_AT } from './version.js';
 
 function info() {
@@ -16,6 +17,7 @@ function info() {
     uptime_s: Math.round(process.uptime()),
     node: process.version,
     sessions: sessionCount(),
+    debug_enabled: !!process.env.DEBUG_TOKEN,
     compile_cache_rules: cacheSize(),
     llm: {
       provider: PROVIDER,
@@ -31,6 +33,40 @@ function info() {
 }
 
 const MAX_BODY = 2 * 1024 * 1024;
+
+// Debug endpoints exist only when DEBUG_TOKEN is set (otherwise they are plain 404s).
+// Send the token as "x-debug-token: <token>" or "Authorization: Bearer <token>".
+function debugAllowed(req) {
+  const want = process.env.DEBUG_TOKEN;
+  if (!want) return false;
+  const auth = req.headers.authorization || '';
+  const got = req.headers['x-debug-token'] || (auth.startsWith('Bearer ') ? auth.slice(7) : '');
+  const a = Buffer.from(String(got));
+  const b = Buffer.from(want);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function handleDebug(req, res, url) {
+  if (url === '/debug/sessions' && req.method === 'GET') return send(res, 200, debugSessions());
+  if (url.startsWith('/debug/session/') && req.method === 'GET') {
+    const d = debugSession(decodeURIComponent(url.slice('/debug/session/'.length)));
+    return d ? send(res, 200, d) : send(res, 404, { error: 'UNKNOWN_SESSION' });
+  }
+  if (url === '/debug/rules' && req.method === 'GET') return send(res, 200, debugRules());
+  if (url === '/debug/compile' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return send(res, 400, { error: 'MALFORMED_JSON' });
+    }
+    if (!body || typeof body.text !== 'string') return send(res, 400, { error: 'MISSING_FIELD', hint: '{"text": "..."}' });
+    const t0 = Date.now();
+    const compiled = await compileText(body.text);
+    return send(res, 200, { ms: Date.now() - t0, outcome_parse: parseOutcome(body.text), compiled });
+  }
+  return send(res, 404, { error: 'NOT_FOUND' });
+}
 
 function send(res, status, body) {
   const data = JSON.stringify(body);
@@ -79,6 +115,7 @@ export function createServer() {
         const out = await handleEvent(ev);
         return send(res, out.status, out.body);
       }
+      if (url.startsWith('/debug/') && debugAllowed(req)) return await handleDebug(req, res, url);
       if ((url === '/' || url === '/info') && req.method === 'GET') {
         return send(res, 200, info());
       }

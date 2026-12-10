@@ -27,6 +27,7 @@ npm run replay                    # replays problem_set/Night_Watch_Night_0.json
 COPIES=50 npm run replay          # 50 nights in parallel (load + isolation)
 BASE_URL=https://your-host npm run replay   # same checks against the deployed service
 node test/compile-eval.js         # LLM compiler accuracy on desk-style texts (needs the API key)
+BASE_URL=https://your-host node test/e2e.js   # full black-box test of a deploy, English rules compiled by the server
 ```
 
 ## Deploy
@@ -46,6 +47,16 @@ The service must stay up for the full 48-hour window, so use an always-on host. 
 | `LLM_EFFORT` | `low` | `low` / `medium` / `high` |
 | `LLM_CONSENSUS` | `2` | Parallel compiles per rule; they must agree, or a third call breaks the tie |
 | `PORT` | `8080` | HTTP port |
+| `DEBUG_TOKEN` | unset | Enables `/debug/*` (send as `x-debug-token` header). Unset means those routes are 404. |
+
+## Internal endpoints
+
+- `GET /info` (public): version, commit, uptime, session count, LLM calls/failures/cost.
+- With `DEBUG_TOKEN` set (header `x-debug-token: <token>`):
+  - `GET /debug/rules`: every rule text seen and what it compiled to, plus failures.
+  - `POST /debug/compile` `{"text": "..."}`: compile one rule on the server.
+  - `GET /debug/sessions`: summary of every night (next seq, buffered seqs, compiling).
+  - `GET /debug/session/<id>`: balances, holds, frozen, compiled rules, recent responses.
 
 ## Architecture
 
