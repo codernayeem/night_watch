@@ -1,5 +1,6 @@
 // Request validation (Problem Statement §7, §8.4). Returns null when valid, else an error code.
 import { parseTs, parseDateDay } from './time.js';
+import { isWhole } from './num.js';
 
 export const EVENT_TYPES = new Set([
   'ANALYST_VERDICT', 'BENEFICIARY_ADD', 'BILL_PAY', 'CARD_TXN', 'DEVICE_CHANGE', 'LOGIN', 'MFS_CASHOUT',
@@ -20,7 +21,7 @@ class Invalid extends Error {
 }
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const isInt = (v) => typeof v === 'number' && Number.isInteger(v);
+const isInt = isWhole;
 
 function req(obj, key) {
   if (!isObj(obj) || !Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === null || obj[key] === undefined) {
@@ -48,9 +49,11 @@ function enumOf(obj, key, set) {
   if (typeof v !== 'string' || !set.has(v)) throw new Invalid('INVALID_FIELD');
   return v;
 }
+// Timestamps are always sent as YYYY-MM-DDTHH:MM:SS+06:00; any other shape or offset is malformed.
+const TS_SHAPE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$/;
 function ts(obj, key) {
   const v = req(obj, key);
-  if (parseTs(v) === null) throw new Invalid('INVALID_FIELD');
+  if (typeof v !== 'string' || !TS_SHAPE.test(v) || parseTs(v) === null) throw new Invalid('INVALID_FIELD');
   return v;
 }
 function object(obj, key) {
@@ -73,9 +76,10 @@ function customer(ev) {
   str(c, 'id');
   enumOf(c, 'segment', SEGMENTS);
   enumOf(c, 'age_band', AGE_BANDS);
-  int(c, 'account_age_days');
-  int(c, 'last_active_days');
-  int(c, 'avg_monthly_out');
+  // day counts and the monthly average can be 0 but never negative
+  if (int(c, 'account_age_days') < 0) throw new Invalid('INVALID_FIELD');
+  if (int(c, 'last_active_days') < 0) throw new Invalid('INVALID_FIELD');
+  if (int(c, 'avg_monthly_out') < 0) throw new Invalid('INVALID_FIELD');
   str(c, 'home_geo');
 }
 
@@ -123,7 +127,7 @@ export function validateEvent(ev) {
         object(ev, 'rules');
         break;
       case 'ANALYST_VERDICT':
-        int(ev, 'ref_seq');
+        if (int(ev, 'ref_seq') < 1) throw new Invalid('INVALID_FIELD');
         enumOf(ev, 'verdict', VERDICTS);
         break;
       case 'BENEFICIARY_ADD': {

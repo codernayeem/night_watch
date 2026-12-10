@@ -4,10 +4,12 @@ import { parseTs, dhakaHourBucket } from './time.js';
 import { compileRuleset, prefetchRuleset } from './compiler.js';
 import { evalCond } from './evaluator.js';
 import { makeFactResolver, MONEY_IN, MONEY_OUT } from './features.js';
+import { add, sub, stringify } from './num.js';
 
-const COMPILE_WAIT_MS = Number(process.env.COMPILE_WAIT_MS || 6500); // how long START/UPDATE replies wait for the compile
+const COMPILE_WAIT_MS = Number(process.env.COMPILE_WAIT_MS || 6000); // how long START/UPDATE replies wait for the compile
 // A money event waits for a still-running compile at most until this long after it arrived.
-const EVENT_BUDGET_MS = Number(process.env.EVENT_BUDGET_MS || 6500);
+const EVENT_BUDGET_MS = Number(process.env.EVENT_BUDGET_MS || 6000);
+const MAX_BUFFER_WAIT_MS = Number(process.env.MAX_BUFFER_WAIT_MS || 6000);
 const SESSION_IDLE_EVICT_MS = Number(process.env.SESSION_IDLE_EVICT_MS || 3 * 3600 * 1000);
 
 const SEVERITY = { APPROVE: 0, HOLD: 1, DECLINE: 2 };
@@ -25,6 +27,7 @@ function canonical(x) {
   if (x && typeof x === 'object') {
     return `{${Object.keys(x).sort().map((k) => `${JSON.stringify(k)}:${canonical(x[k])}`).join(',')}}`;
   }
+  if (typeof x === 'bigint') return `${x}n`;
   return JSON.stringify(x);
 }
 /** Identity of a delivery's payload. received_at is network metadata, so it is excluded. */
@@ -181,6 +184,10 @@ export class Session {
     if (this.gapTimer && this.gapTimerSeq === this.nextSeq) return; // keep the running clock
     if (this.gapTimer) clearTimeout(this.gapTimer);
     this.gapTimerSeq = this.nextSeq;
+    // Chained gaps add up (1.5 s each); cap so no buffered event waits past MAX_BUFFER_WAIT_MS.
+    let oldest = Infinity;
+    for (const p of this.pending.values()) oldest = Math.min(oldest, p.arrivedAt);
+    const delay = Math.max(0, Math.min(this.gapMs, oldest + MAX_BUFFER_WAIT_MS - Date.now()));
     this.gapTimer = setTimeout(() => {
       this.gapTimer = null;
       this.gapTimerSeq = null;
@@ -194,7 +201,7 @@ export class Session {
       log(`session ${this.id}: gap timeout, giving up seq ${this.nextSeq}..${lowest - 1}`);
       this.nextSeq = lowest;
       this.drain();
-    }, this.gapMs);
+    }, delay);
   }
 
   /** Process the event whose turn it is. Returns { res, wait? }. */
@@ -235,9 +242,9 @@ export class Session {
     if (hold && hold.open) {
       hold.open = false;
       if (ev.verdict === 'FRAUD') {
-        this.available.set(hold.acct, this.available.get(hold.acct) + hold.amount); // released
+        this.available.set(hold.acct, add(this.available.get(hold.acct), hold.amount)); // released
       } else if (hold.internalTo && this.available.has(hold.internalTo)) {
-        this.available.set(hold.internalTo, this.available.get(hold.internalTo) + hold.amount); // captured
+        this.available.set(hold.internalTo, add(this.available.get(hold.internalTo), hold.amount)); // captured
       }
     }
     if (ev.verdict === 'FRAUD' && ref.e.type === 'TRANSFER') {
@@ -248,7 +255,7 @@ export class Session {
 
   moneyIn(ev) {
     const acct = ev.account_id;
-    const bal = this.available.get(acct) + ev.amount;
+    const bal = add(this.available.get(acct), ev.amount);
     this.available.set(acct, bal);
     return {
       decision: 'APPROVE',
@@ -319,14 +326,14 @@ export class Session {
     const internalTo = ev.type === 'TRANSFER' && ev.rail === 'INTERNAL' ? ev.counterparty?.account_id : null;
     let bal = avail;
     if (decision === 'APPROVE') {
-      bal = avail - amt;
+      bal = sub(avail, amt);
       this.available.set(acct, bal);
       if (internalTo && this.available.has(internalTo)) {
-        this.available.set(internalTo, this.available.get(internalTo) + amt);
+        this.available.set(internalTo, add(this.available.get(internalTo), amt));
         if (internalTo === acct) bal = this.available.get(acct);
       }
     } else if (decision === 'HOLD') {
-      bal = avail - amt;
+      bal = sub(avail, amt);
       this.available.set(acct, bal);
       this.holds.set(ev.seq, { acct, amount: amt, internalTo, open: true });
     }
@@ -334,7 +341,7 @@ export class Session {
     const facts = {};
     for (const f of rs.echoFacts) facts[f] = get(f);
 
-    const factStr = Object.entries(facts).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ');
+    const factStr = Object.entries(facts).map(([k, v]) => `${k}=${stringify(v)}`).join(', ');
     const by = matched.length ? `by ${matched.map((r) => r.id).join(', ')}` : 'by default (no rule matched)';
     const explanation = `${decision} ${by} (${reasons.join(', ')}); facts: ${factStr || 'none'}.${note}${actions.length ? ` Account ${acct} frozen.` : ''}`;
 

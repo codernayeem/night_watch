@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { handleEvent, sessionCount, debugSessions, debugSession } from './engine.js';
 import { PROVIDER, MODEL, FALLBACK_MODELS, llmStats, cacheSize, debugRules, compileText, parseOutcome } from './compiler.js';
 import { VERSION, COMMIT, STARTED_AT } from './version.js';
+import { parseJson, stringify, JSON_SOURCE_ACCESS } from './num.js';
 
 function info() {
   return {
@@ -16,6 +17,7 @@ function info() {
     started_at: STARTED_AT,
     uptime_s: Math.round(process.uptime()),
     node: process.version,
+    exact_json_numbers: JSON_SOURCE_ACCESS,
     sessions: sessionCount(),
     debug_enabled: !!process.env.DEBUG_TOKEN,
     compile_cache_rules: cacheSize(),
@@ -69,7 +71,7 @@ async function handleDebug(req, res, url) {
 }
 
 function send(res, status, body) {
-  const data = JSON.stringify(body);
+  const data = stringify(body);
   res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) });
   res.end(data);
 }
@@ -107,7 +109,7 @@ export function createServer() {
         }
         let ev;
         try {
-          ev = JSON.parse(raw);
+          ev = parseJson(raw);
         } catch {
           return send(res, 400, { error: 'MALFORMED_JSON' });
         }

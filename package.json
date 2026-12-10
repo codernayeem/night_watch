@@ -1,6 +1,6 @@
 {
   "name": "night-watch",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Byte City Bank real-time fraud rule engine (RUET CSE Fest 2K27 AI Hackathon - Night Watch)",
   "type": "module",
   "main": "src/server.js",

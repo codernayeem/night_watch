@@ -7,6 +7,7 @@ import path from 'node:path';
 import { SYSTEM_PROMPT } from './prompt.js';
 import { collectFacts } from './evaluator.js';
 import { isEchoedFact } from './features.js';
+import { isNum, parseJson, stringify } from './num.js';
 
 const OPENROUTER_KEY = process.env.OPEN_ROUTER_API_KEY || process.env.OPENROUTER_API_KEY || '';
 export const PROVIDER = 'openrouter';
@@ -18,7 +19,7 @@ const EFFORT = process.env.LLM_EFFORT || 'low';
 const CONSENSUS = Math.max(1, Number(process.env.LLM_CONSENSUS || 2));
 const CALL_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 12000);
 const EXTRA_CALL_BUDGET_MS = Number(process.env.LLM_EXTRA_BUDGET_MS || 4000);
-const MAX_PARALLEL_CALLS = Number(process.env.LLM_MAX_PARALLEL || 24);
+const MAX_PARALLEL_CALLS = Number(process.env.LLM_MAX_PARALLEL || 96); // many nights may start at once
 const CACHE_FILE = process.env.COMPILE_CACHE_FILE || path.resolve('data', 'compile-cache.json');
 
 const DECISIONS = new Set(['APPROVE', 'HOLD', 'DECLINE']);
@@ -38,7 +39,7 @@ const normText = (t) => String(t).trim().replace(/\s+/g, ' ');
 function loadDiskCache() {
   if (CACHE_FILE.endsWith('off')) return;
   try {
-    const raw = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+    const raw = parseJson(fs.readFileSync(CACHE_FILE, 'utf8'), { markFloats: false });
     for (const [k, v] of Object.entries(raw)) memCache.set(k, v);
     log(`loaded ${memCache.size} cached rules from ${CACHE_FILE}`);
   } catch {
@@ -57,7 +58,7 @@ function persist(key) {
       fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
       const obj = {};
       for (const k of diskKeys) if (memCache.has(k)) obj[k] = memCache.get(k);
-      fs.writeFileSync(CACHE_FILE, JSON.stringify(obj, null, 1));
+      fs.writeFileSync(CACHE_FILE, stringify(obj));
     } catch (e) {
       log('cache save failed:', e.message);
     }
@@ -137,8 +138,8 @@ function validCond(c, depth = 0) {
   const v = c.value;
   if (['in', 'not_in'].includes(c.op)) return Array.isArray(v);
   if (c.op === 'contains_any') return Array.isArray(v) && v.every((e) => typeof e === 'string');
-  if (['gt', 'gte', 'lt', 'lte'].includes(c.op)) return typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean';
-  return v === null || ['number', 'string', 'boolean'].includes(typeof v);
+  if (['gt', 'gte', 'lt', 'lte'].includes(c.op)) return isNum(v) || typeof v === 'string' || typeof v === 'boolean';
+  return v === null || isNum(v) || ['string', 'boolean'].includes(typeof v);
 }
 
 function collectValues(c, nums, strs) {
@@ -148,14 +149,52 @@ function collectValues(c, nums, strs) {
   if ('not' in c) return collectValues(c.not, nums, strs);
   const vals = Array.isArray(c.value) ? c.value : [c.value];
   for (const v of vals) {
-    if (typeof v === 'number') nums.add(v);
+    if (isNum(v)) nums.add(String(v));
     else if (typeof v === 'string') strs.add(v);
   }
 }
 
+// Words a text must contain for a feature family to be plausible (catches count/sum/max/"counting this one" swaps).
+const FEATURE_CUES = [
+  [/^f\.(out_sum_\d+m|out_sum_30m_inc|out_new_sum_90m|cust_amt_60m)$/, /\b(total|totals|sum|add(s|ed)? up|altogether|combined|in all|together|comes? to|worth)\b/i],
+  [/^f\.(card_max_\d+m|cash_max_45m|tr_max_60m)$/, /\b(largest|biggest|highest|greatest|maximum|max|most|top)\b/i],
+  [/^f\.(out_sum_30m_inc|agents_90m|cp_senders_30m|senders_15m|senders_to_cp_60m|card_max_120m)$/, /\b(counting|including|includes|included|plus|along with|together with|as well as)\b[^.;]{0,30}\b(this|current)\b|\bthis (one|payment|transfer|event|cash-out|card payment)\b[^.;]{0,20}\b(included|counts|too|also)\b/i],
+];
+function cuesOk(text, compiled) {
+  const plain = stripQuotedKeep(text);
+  for (const f of collectFacts(compiled.when)) {
+    for (const [re, cue] of FEATURE_CUES) if (re.test(f) && !cue.test(plain)) return false;
+  }
+  return true;
+}
+
+// Deterministic repair of the one confusion seen in testing: outgoing-payment COUNT vs SUM with the same window.
+// Only fires when the wording is unambiguous (count words and no sum words, or the reverse).
+const SUM_CUE = FEATURE_CUES[0][1];
+const COUNT_CUE = /\b(number of|how many|times)\b|\b\d+ or more (earlier )?outgoing payments?\b|\bat least \d+ (earlier )?outgoing payments?\b/i;
+const COUNT_OF = { 10: 'f.out_count_10m', 15: 'f.out_count_15m', 20: 'f.out_count_20m', 25: 'f.out_count_25m', 30: 'f.out_count_30m', 60: 'f.out_cnt_60m' };
+const SUM_OF = { 15: 'f.out_sum_15m', 30: 'f.out_sum_30m', 60: 'f.out_sum_60m', 90: 'f.out_sum_90m' };
+function repairCountSum(text, when) {
+  const plain = stripQuotedKeep(text);
+  const sumWords = SUM_CUE.test(plain);
+  const countWords = COUNT_CUE.test(plain);
+  if (sumWords === countWords) return when; // both or neither: leave it to the model
+  const walk = (c) => {
+    if (Array.isArray(c.all)) return { all: c.all.map(walk) };
+    if (Array.isArray(c.any)) return { any: c.any.map(walk) };
+    if (c.not) return { not: walk(c.not) };
+    let m;
+    if (!sumWords && (m = /^f\.out_sum_(\d+)m$/.exec(c.fact)) && COUNT_OF[m[1]]) return { ...c, fact: COUNT_OF[m[1]] };
+    if (!countWords && ((m = /^f\.out_count_(\d+)m$/.exec(c.fact)) || (c.fact === 'f.out_cnt_60m' && (m = [0, '60']))) && SUM_OF[m[1]]) return { ...c, fact: SUM_OF[m[1]] };
+    return c;
+  };
+  return walk(when);
+}
+
 /** Soft check that the compiled values come from the text. */
 function grounded(text, compiled) {
-  const textNums = new Set((stripQuotedKeep(text).match(/-?\d+/g) || []).map(Number));
+  if (!cuesOk(text, compiled)) return false;
+  const textNums = new Set((stripQuotedKeep(text).match(/-?\d+/g) || []).map((d) => String(BigInt(d))));
   const quoted = [...text.matchAll(/"([^"]*)"|“([^”]*)”/g)].map((m) => m[1] ?? m[2]);
   const nums = new Set();
   const strs = new Set();
@@ -177,6 +216,7 @@ function stripQuotedKeep(text) {
 function canonical(x) {
   if (Array.isArray(x)) return `[${x.map(canonical).join(',')}]`;
   if (x && typeof x === 'object') return `{${Object.keys(x).sort().map((k) => `${JSON.stringify(k)}:${canonical(x[k])}`).join(',')}}`;
+  if (typeof x === 'bigint') return `${x}n`;
   return JSON.stringify(x);
 }
 
@@ -199,7 +239,7 @@ function extractJson(txt) {
   const s = txt.indexOf('{');
   const e = txt.lastIndexOf('}');
   if (s < 0 || e <= s) throw new Error('no JSON in model output');
-  return JSON.parse(txt.slice(s, e + 1));
+  return parseJson(txt.slice(s, e + 1), { markFloats: false });
 }
 
 let testModel = null;
@@ -278,7 +318,7 @@ async function compileOnce(text, outcome) {
   const raw = await withSlot(() => callModel(text));
   if (!raw || !validCond(raw.when)) throw new Error('invalid condition from model');
   const compiled = {
-    when: raw.when,
+    when: repairCountSum(text, raw.when),
     decision: outcome.decision ?? (DECISIONS.has(raw.decision) ? raw.decision : null),
     reason: outcome.reason ?? (REASONS.has(raw.reason) ? raw.reason : null),
     freeze: outcome.freeze || raw.freeze === true,
@@ -307,7 +347,8 @@ async function compileFresh(text) {
 
   let groups = agree(cands);
   const unanimous = cands.length >= Math.min(2, CONSENSUS) && groups.length === 1;
-  if (!unanimous && Date.now() - started < EXTRA_CALL_BUDGET_MS) {
+  // One more call when the calls disagree, or agree on something that fails the grounding/cue checks.
+  if ((!unanimous || !grounded(text, groups[0][0])) && Date.now() - started < EXTRA_CALL_BUDGET_MS) {
     try {
       cands.push(await compileOnce(text, outcome));
       groups = agree(cands);
@@ -317,8 +358,9 @@ async function compileFresh(text) {
   }
   if (!cands.length) return null;
 
-  // Prefer the biggest agreeing group; among ties prefer a grounded one.
-  const best = groups.find((g) => g.length === groups[0].length && grounded(text, g[0])) || groups[0];
+  // Votes, plus a bonus for passing the grounding/cue checks (so 1 grounded beats 2 that are not).
+  const score = (g) => g.length + (grounded(text, g[0]) ? 1.5 : 0);
+  const best = [...groups].sort((a, b) => score(b) - score(a))[0];
   const chosen = best[0];
   const confident = best.length >= 2 || (CONSENSUS === 1 && grounded(text, chosen));
   if (groups.length > 1) log(`consensus split (${groups.map((g) => g.length).join('/')}) for: ${text.slice(0, 80)}...`);

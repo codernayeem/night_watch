@@ -89,3 +89,6 @@ src/prompt.js     compiler system prompt (keyword table + desk conventions)
 - **Several matching rules, none with stop:** the decision is the most severe (DECLINE > HOLD > APPROVE). `reason_codes` are the matched rules' reasons in evaluation order, de-duplicated, without `NONE` (`["NONE"]` if nothing is left). See `combine()` in `src/engine.js`.
 - **Duplicate detection** compares the whole payload except `received_at`.
 - **When a gap timeout fires,** every missing seq up to the lowest buffered seq is given up at once.
+- **Numbers are exact at any size.** Integers past 2^53 are parsed as BigInt (`src/num.js`, needs Node 21+; `/info` shows `exact_json_numbers`), so balances, sums and `txn.amount_pct_of_monthly_avg` never round.
+- **Strict validation where the statement implies it:** a number written with a fraction or exponent (`5000.0`, `1e3`) is not an integer (`INVALID_FIELD`); timestamps must be exactly `YYYY-MM-DDTHH:MM:SS+06:00`; `received_at` earlier than `ts`, negative day counts / `avg_monthly_out`, and `ref_seq < 1` are impossible values (`INVALID_FIELD`).
+- **Timing guards:** START/UPDATE replies and money events wait for a running compile at most 6 s after arrival; chained gap timeouts never hold an event more than 6 s.

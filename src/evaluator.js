@@ -1,8 +1,13 @@
 // Condition evaluation (Rule Language §1.3, §1.4). Every condition is exactly true or false.
 
+import { isNum, numEq } from './num.js';
+
 const nfcLower = (s) => s.normalize('NFC').toLowerCase();
 const isMissing = (v) => v === undefined || v === null;
-const sameJsonType = (a, b) => typeof a === typeof b && a !== null && b !== null && typeof a !== 'object';
+// JSON types: number (JS number or BigInt), string, boolean. Booleans are never numbers.
+const jsonType = (v) => (isNum(v) ? 'number' : typeof v);
+const sameJsonType = (a, b) => a !== null && b !== null && typeof a !== 'object' && typeof b !== 'object' && jsonType(a) === jsonType(b);
+const same = (a, b) => sameJsonType(a, b) && (isNum(a) ? numEq(a, b) : a === b);
 
 /** Evaluate a compiled condition. getFact(name) returns a scalar or null (missing). */
 export function evalCond(c, getFact) {
@@ -32,23 +37,23 @@ function evalLeaf(c, getFact) {
 
   switch (op) {
     case 'eq':
-      return sameJsonType(v, val) && v === val;
+      return same(v, val);
     case 'neq':
-      return sameJsonType(v, val) && v !== val;
+      return sameJsonType(v, val) && !same(v, val);
     case 'gt':
-      return typeof v === 'number' && typeof val === 'number' && v > val;
+      return isNum(v) && isNum(val) && v > val;
     case 'gte':
-      return typeof v === 'number' && typeof val === 'number' && v >= val;
+      return isNum(v) && isNum(val) && v >= val;
     case 'lt':
-      return typeof v === 'number' && typeof val === 'number' && v < val;
+      return isNum(v) && isNum(val) && v < val;
     case 'lte':
-      return typeof v === 'number' && typeof val === 'number' && v <= val;
+      return isNum(v) && isNum(val) && v <= val;
     case 'in':
       if (!Array.isArray(val)) return false;
-      return val.some((e) => sameJsonType(e, v) && e === v);
+      return val.some((e) => same(e, v));
     case 'not_in':
       if (!Array.isArray(val)) return false;
-      return !val.some((e) => sameJsonType(e, v) && e === v);
+      return !val.some((e) => same(e, v));
     case 'contains_any': {
       if (typeof v !== 'string' || !Array.isArray(val)) return false;
       const hay = nfcLower(v);

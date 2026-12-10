@@ -2,13 +2,14 @@
 // Every value is computed from the night's history exactly as the keyword table says.
 // A return value of null means "missing".
 import { dhakaHour, dhakaDay, parseDateDay, wholeMinutes } from './time.js';
+import { isNum, add, pctFloor } from './num.js';
 
 export const OUT4 = ['TRANSFER', 'MFS_CASHOUT', 'CARD_TXN', 'BILL_PAY'];
 export const MONEY_OUT = new Set(OUT4);
 export const MONEY_IN = new Set(['SALARY_CREDIT', 'REMITTANCE_IN']);
 
 const present = (v) => v !== undefined && v !== null;
-const amountOf = (e) => (typeof e.amount === 'number' ? e.amount : null);
+const amountOf = (e) => (isNum(e.amount) ? e.amount : null);
 
 // Keys shared between the current event and past events.
 const KEY = {
@@ -49,7 +50,7 @@ function windowFeature({ types, key, mins, inc = false, filter = null, agg, fiel
         let s = 0;
         for (const e of items) {
           const a = amountOf(e);
-          if (a !== null) s += a;
+          if (a !== null) s = add(s, a);
         }
         return s;
       }
@@ -112,7 +113,7 @@ export const FEATURES = {
   'f.cashouts_10m': windowFeature({ types: ['MFS_CASHOUT'], key: KEY.account, mins: 10, agg: 'count' }),
   'f.cp_senders_30m': windowFeature({ types: ['TRANSFER'], key: KEY.payee, mins: 30, inc: true, agg: 'distinct', field: (e) => e.account_id }),
   'f.cust_amt_60m': windowFeature({ types: ['TRANSFER', 'LOGIN'], key: KEY.customer, mins: 60, agg: 'sum' }),
-  'f.dev_big_60m': windowFeature({ types: ['TRANSFER', 'MFS_CASHOUT'], key: KEY.device, mins: 60, agg: 'count', filter: (e) => typeof e.amount === 'number' && e.amount >= 10000 }),
+  'f.dev_big_60m': windowFeature({ types: ['TRANSFER', 'MFS_CASHOUT'], key: KEY.device, mins: 60, agg: 'count', filter: (e) => isNum(e.amount) && e.amount >= 10000 }),
   'f.dev_fail_30m': windowFeature({ types: ['LOGIN'], key: KEY.device, mins: 30, agg: 'count', filter: failed }),
   'f.dev_people_60m': windowFeature({ types: ['LOGIN', 'TRANSFER'], key: KEY.device, mins: 60, agg: 'distinct', field: (e) => e.customer?.id }),
   'f.devices_60m': windowFeature({ types: ['LOGIN'], key: KEY.customer, mins: 60, agg: 'distinct', field: (e) => e.device_id }),
@@ -133,7 +134,7 @@ export const FEATURES = {
   'f.payers_60m': windowFeature({ types: ['TRANSFER'], key: KEY.payee, mins: 60, agg: 'distinct', field: (e) => e.account_id }),
   'f.senders_15m': windowFeature({ types: ['TRANSFER'], key: KEY.payee, mins: 15, inc: true, agg: 'distinct', field: (e) => e.account_id }),
   'f.senders_to_cp_60m': windowFeature({ types: ['TRANSFER'], key: KEY.payee, mins: 60, inc: true, agg: 'distinct', field: (e) => e.account_id }),
-  'f.small_card_10m': windowFeature({ types: ['CARD_TXN'], key: KEY.card, mins: 10, agg: 'count', filter: (e) => typeof e.amount === 'number' && e.amount <= 100 }),
+  'f.small_card_10m': windowFeature({ types: ['CARD_TXN'], key: KEY.card, mins: 10, agg: 'count', filter: (e) => isNum(e.amount) && e.amount <= 100 }),
   'f.tr_max_60m': windowFeature({ types: ['TRANSFER'], key: KEY.account, mins: 60, agg: 'max' }),
 };
 for (const n of [20, 30, 45, 60]) {
@@ -157,10 +158,8 @@ export const BUILTINS = {
     if (!MONEY_OUT.has(ctx.ev.type)) return null;
     const a = amountOf(ctx.ev);
     if (a === null) return null;
-    const avg = typeof ctx.ev.customer?.avg_monthly_out === 'number' ? ctx.ev.customer.avg_monthly_out : 0;
-    const den = Math.max(1, avg);
-    // exact integer floor division
-    return Number((BigInt(a) * 100n) / BigInt(Math.trunc(den)));
+    const avg = isNum(ctx.ev.customer?.avg_monthly_out) ? ctx.ev.customer.avg_monthly_out : 0;
+    return pctFloor(a, avg); // exact floor(amount x 100 / max(1, avg)), any size
   },
   'counterparty.is_new': (ctx) => (ctx.ev.type === 'TRANSFER' ? !present(ctx.ev.counterparty?.first_seen) : null),
   'counterparty.first_seen_days': (ctx) => {
