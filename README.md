@@ -32,7 +32,8 @@ BASE_URL=https://your-host npm run replay   # same checks against the deployed s
 
 The service must stay up for the full 48-hour window, so use an always-on host. Free tiers that sleep won't work.
 
-- **Run exactly one instance / one process.** All state is in memory.
+- **Run exactly one instance / one process.** State is in memory and journaled to `DATA_DIR`.
+- **Mount `/app/data` as a persistent volume** (Docker: `-v nightwatch-data:/app/data`). It holds `journal/<session>.jsonl` (every processed event with its response) and `compile-cache.json`. On boot the server rebuilds every night from the journal, so a restart keeps balances, holds, freezes, duplicates and the next seq. Without the volume a restart loses every night in progress.
 - Set `OPEN_ROUTER_API_KEY` in the host's environment or secrets. It is the only required variable. Never commit it.
 - Start command: `npm start`, or use the `Dockerfile`.
 - Health check path: `/health`.
@@ -45,16 +46,19 @@ The service must stay up for the full 48-hour window, so use an always-on host. 
 | `LLM_EFFORT` | `low` | `low` / `medium` / `high` |
 | `LLM_CONSENSUS` | `2` | Parallel compiles per rule; they must agree, or a third call breaks the tie |
 | `PORT` | `8080` | HTTP port |
+| `DATA_DIR` | `./data` (`/app/data` in Docker) | Journal + compile cache; `off` disables both |
+| `SESSION_IDLE_EVICT_MS` | `10800000` (3 h) | Idle nights leave memory; their journal stays and they reload on the next request |
 | `DEBUG_TOKEN` | unset | Enables `/debug/*` (send as `x-debug-token` header). Unset means those routes are 404. |
 
 ## Internal endpoints
 
-- `GET /info` (public): version, commit, uptime, session count, LLM calls/failures/cost.
+- `GET /info` (public): version, commit, uptime, session count, memory (MB), events in memory, journal size, LLM calls/failures/cost.
 - With `DEBUG_TOKEN` set (header `x-debug-token: <token>`):
   - `GET /debug/rules`: every rule text seen and what it compiled to, plus failures.
   - `POST /debug/compile` `{"text": "..."}`: compile one rule on the server.
   - `GET /debug/sessions`: summary of every night (next seq, buffered seqs, compiling).
   - `GET /debug/session/<id>`: balances, holds, frozen, compiled rules, recent responses.
+  - `POST /debug/reset` `{"prefix": "JDG-"}` or `{"all": true}`: delete matching nights from memory and the journal (the compile cache is kept). Use after testing on the deploy.
 
 ## Architecture
 

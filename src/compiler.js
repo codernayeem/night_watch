@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { SYSTEM_PROMPT } from './prompt.js';
 import { collectFacts } from './evaluator.js';
-import { isEchoedFact } from './features.js';
+import { isEchoedFact, isKnownFact } from './features.js';
 import { isNum, parseJson, stringify } from './num.js';
 
 const OPENROUTER_KEY = process.env.OPEN_ROUTER_API_KEY || process.env.OPENROUTER_API_KEY || '';
@@ -20,7 +20,7 @@ const CONSENSUS = Math.max(1, Number(process.env.LLM_CONSENSUS || 2));
 const CALL_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 12000);
 const EXTRA_CALL_BUDGET_MS = Number(process.env.LLM_EXTRA_BUDGET_MS || 4000);
 const MAX_PARALLEL_CALLS = Number(process.env.LLM_MAX_PARALLEL || 96); // many nights may start at once
-const CACHE_FILE = process.env.COMPILE_CACHE_FILE || path.resolve('data', 'compile-cache.json');
+const CACHE_FILE = process.env.COMPILE_CACHE_FILE || path.join(process.env.DATA_DIR || path.resolve('data'), 'compile-cache.json');
 
 const DECISIONS = new Set(['APPROVE', 'HOLD', 'DECLINE']);
 const REASONS = new Set(['ACCOUNT_TAKEOVER', 'MULE_ACTIVITY', 'SOCIAL_ENGINEERING_SCAM', 'CARD_TESTING', 'DORMANT_REACTIVATION', 'NONE']);
@@ -40,7 +40,10 @@ function loadDiskCache() {
   if (CACHE_FILE.endsWith('off')) return;
   try {
     const raw = parseJson(fs.readFileSync(CACHE_FILE, 'utf8'), { markFloats: false });
-    for (const [k, v] of Object.entries(raw)) memCache.set(k, v);
+    for (const [k, v] of Object.entries(raw)) {
+      memCache.set(k, v);
+      diskKeys.add(k); // keep old entries in the file on the next save
+    }
     log(`loaded ${memCache.size} cached rules from ${CACHE_FILE}`);
   } catch {
     /* no cache yet */
@@ -58,7 +61,8 @@ function persist(key) {
       fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
       const obj = {};
       for (const k of diskKeys) if (memCache.has(k)) obj[k] = memCache.get(k);
-      fs.writeFileSync(CACHE_FILE, stringify(obj));
+      fs.writeFileSync(`${CACHE_FILE}.tmp`, stringify(obj));
+      fs.renameSync(`${CACHE_FILE}.tmp`, CACHE_FILE); // atomic: a crash never leaves half a file
     } catch (e) {
       log('cache save failed:', e.message);
     }
@@ -220,6 +224,31 @@ function canonical(x) {
   return JSON.stringify(x);
 }
 
+/**
+ * Meaning-preserving normal form used only to decide whether candidates agree:
+ * all/any children are order-free, nested same-kind groups flatten, one-child groups unwrap,
+ * and every name outside the keyword table is the same "undefined" (all read as missing).
+ */
+function normWhen(c) {
+  if (!c || typeof c !== 'object') return c;
+  for (const op of ['all', 'any']) {
+    if (Array.isArray(c[op])) {
+      const kids = [];
+      for (const k of c[op].map(normWhen)) {
+        if (k && Array.isArray(k[op])) kids.push(...k[op]);
+        else kids.push(k);
+      }
+      if (kids.length === 1) return kids[0];
+      kids.sort((a, b) => (canonical(a) < canonical(b) ? -1 : canonical(a) > canonical(b) ? 1 : 0));
+      return { [op]: kids };
+    }
+  }
+  if ('not' in c) return { not: normWhen(c.not) };
+  const fact = typeof c.fact === 'string' && isKnownFact(c.fact) ? c.fact : 'undefined';
+  return c.op === 'is_missing' ? { fact, op: c.op } : { fact, op: c.op, value: c.value };
+}
+const agreeKey = (c) => canonical({ ...c, when: normWhen(c.when) });
+
 // ---------------------------------------------------------------- LLM
 let active = 0;
 const waiters = [];
@@ -339,7 +368,7 @@ async function compileFresh(text) {
   const agree = (list) => {
     const groups = new Map();
     for (const c of list) {
-      const k = canonical(c);
+      const k = agreeKey(c);
       groups.set(k, [...(groups.get(k) || []), c]);
     }
     return [...groups.values()].sort((a, b) => b.length - a.length);
@@ -401,7 +430,7 @@ export function compileText(text) {
       memCache.set(key, res.compiled);
       confidence.set(key, res.confident);
       failures.delete(key);
-      if (res.confident) persist(key);
+      persist(key); // every compile, so a restart reuses exactly the same rules
       return res.compiled;
     } catch (e) {
       log('compile failed:', e.message);

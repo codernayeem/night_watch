@@ -1,7 +1,7 @@
 // Bump VERSION on every deploy-worthy change so GET /info shows what is live.
 import fs from 'node:fs';
 
-export const VERSION = '1.5.0';
+export const VERSION = '1.6.0';
 export const STARTED_AT = new Date().toISOString();
 
 /** Git commit of the running build: host-provided env var, else read from .git if present. */

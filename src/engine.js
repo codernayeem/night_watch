@@ -5,6 +5,7 @@ import { compileRuleset, prefetchRuleset } from './compiler.js';
 import { evalCond } from './evaluator.js';
 import { makeFactResolver, MONEY_IN, MONEY_OUT } from './features.js';
 import { add, sub, stringify } from './num.js';
+import * as journal from './journal.js';
 
 const COMPILE_WAIT_MS = Number(process.env.COMPILE_WAIT_MS || 6000); // how long START/UPDATE replies wait for the compile
 // A money event waits for a still-running compile at most until this long after it arrived.
@@ -168,6 +169,7 @@ export class Session {
         p.rec.wait = out.wait || null;
         this.pending.delete(p.ev.seq);
         this.responses.set(p.ev.seq, { key: p.key, res: out.res });
+        journal.append(this.id, p.ev, out.res);
         this.nextSeq = p.ev.seq + 1;
         p.resolve(out.res);
       }
@@ -237,6 +239,54 @@ export class Session {
     this.history.push(rec);
     this.bySeq.set(ev.seq, rec);
     return { res, wait };
+  }
+
+  /**
+   * Rebuild state from a journaled event and the response it got (restart recovery).
+   * Applies the recorded outcome instead of re-evaluating rules, so state comes back exactly.
+   */
+  replay(ev, res) {
+    const t = parseTs(ev.ts);
+    const b = res.body || {};
+    if (ev.type === 'SESSION_START') this.replayRules = ev.config.rules;
+    else if (ev.type === 'RULES_UPDATE') this.replayRules = ev.rules;
+    else if (ev.type === 'ANALYST_VERDICT') this.applyVerdict(ev);
+    else if (MONEY_IN.has(ev.type)) this.available.set(ev.account_id, add(this.available.get(ev.account_id), ev.amount));
+    else if (MONEY_OUT.has(ev.type)) {
+      const acct = ev.account_id;
+      const avail = this.available.get(acct);
+      const internalTo = ev.type === 'TRANSFER' && ev.rail === 'INTERNAL' ? ev.counterparty?.account_id : null;
+      if (b.decision === 'APPROVE') {
+        this.available.set(acct, sub(avail, ev.amount));
+        if (internalTo && this.available.has(internalTo)) this.available.set(internalTo, add(this.available.get(internalTo), ev.amount));
+      } else if (b.decision === 'HOLD') {
+        this.available.set(acct, sub(avail, ev.amount));
+        this.holds.set(ev.seq, { acct, amount: ev.amount, internalTo, open: true });
+        const hb = dhakaHourBucket(t);
+        this.holdsPerHour.set(hb, (this.holdsPerHour.get(hb) || 0) + 1);
+      } else if (b.decision === 'DECLINE' && Array.isArray(b.actions) && b.actions.some((a) => a.type === 'FREEZE')) {
+        this.frozen.add(acct);
+      }
+    }
+    const rec = { e: ev, t };
+    this.history.push(rec);
+    this.bySeq.set(ev.seq, rec);
+    this.responses.set(ev.seq, { key: payloadKey(ev), res });
+    this.nextSeq = ev.seq + 1;
+  }
+
+  /** After replay: put the latest ruleset back in force (compiles come from the disk cache). */
+  finishReplay() {
+    if (this.replayRules) this.ruleset = compileRuleset(this.replayRules);
+    delete this.replayRules;
+    this.lastActive = Date.now();
+  }
+
+  /** Drop this session (reset): stop its timer and release anything waiting. */
+  close() {
+    if (this.gapTimer) clearTimeout(this.gapTimer);
+    for (const p of this.pending.values()) p.resolve(err(400, 'UNKNOWN_SESSION'));
+    this.pending.clear();
   }
 
   applyVerdict(ev) {
@@ -371,6 +421,11 @@ export async function handleEvent(ev) {
 
   let s = sessions.get(ev.session_id);
   if (!s) {
+    // A night evicted from memory after long idleness comes back from its journal on demand.
+    const entries = journal.loadOne(ev.session_id);
+    if (entries && entries.length) s = rebuild(ev.session_id, entries);
+  }
+  if (!s) {
     if (ev.type !== 'SESSION_START') return err(400, 'UNKNOWN_SESSION');
     s = new Session(ev);
     sessions.set(ev.session_id, s);
@@ -395,6 +450,75 @@ export function debugSession(id, recent = 30) {
   return s ? s.detail(recent) : null;
 }
 
+/** Rebuild one session from its journal entries and register it (null if unusable). */
+function rebuild(sid, entries) {
+  entries.sort((a, b) => a.ev.seq - b.ev.seq);
+  if (!entries.length || entries[0].ev.type !== 'SESSION_START') return null;
+  try {
+    const s = new Session(entries[0].ev);
+    let last = 0;
+    for (const { ev, res } of entries) {
+      if (ev.seq <= last) continue; // never replay a seq twice
+      s.replay(ev, res);
+      last = ev.seq;
+    }
+    s.finishReplay();
+    sessions.set(sid, s);
+    return s;
+  } catch (e) {
+    log(`restore of ${sid} failed:`, e.message);
+    return null;
+  }
+}
+
+/** Rebuild every journaled session (call once at boot, before listening). */
+export function restoreSessions() {
+  const t0 = Date.now();
+  let n = 0;
+  let events = 0;
+  for (const { sid, entries } of journal.loadAll()) {
+    if (sessions.has(sid)) continue;
+    const s = rebuild(sid, entries);
+    if (s) {
+      n++;
+      events += s.history.length;
+    }
+  }
+  if (n) log(`restored ${n} sessions (${events} events) from the journal in ${Date.now() - t0} ms`);
+  return { sessions: n, events };
+}
+
+/** Remove sessions (memory + journal): { prefix: "JDG-" } or { all: true }. Returns how many. */
+export function resetSessions({ prefix, all } = {}) {
+  const match = (id) => all === true || (typeof prefix === 'string' && prefix.length > 0 && id.startsWith(prefix));
+  let removed = 0;
+  for (const [id, s] of sessions) {
+    if (!match(id)) continue;
+    s.close();
+    sessions.delete(id);
+    journal.remove(id);
+    removed++;
+  }
+  for (const id of journal.listSessions()) {
+    if (match(id) && !sessions.has(id)) {
+      journal.remove(id);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+/** Memory/size numbers for /info. */
+export function engineStats() {
+  let events = 0;
+  let buffered = 0;
+  for (const s of sessions.values()) {
+    events += s.history.length;
+    buffered += s.pending.size;
+  }
+  return { sessions: sessions.size, events_in_memory: events, buffered_now: buffered, journal: journal.stats() };
+}
+
 export function sessionCount() {
   return sessions.size;
 }
@@ -402,6 +526,8 @@ export function sessionCount() {
 setInterval(() => {
   const now = Date.now();
   for (const [id, s] of sessions) {
-    if (now - s.lastActive > SESSION_IDLE_EVICT_MS && s.pending.size === 0) sessions.delete(id);
+    if (now - s.lastActive > SESSION_IDLE_EVICT_MS && s.pending.size === 0) {
+      sessions.delete(id); // memory only: the journal stays, and the night is restored if it is asked for again
+    }
   }
-}, 10 * 60 * 1000).unref();
+}, Math.min(10 * 60 * 1000, Math.max(1000, SESSION_IDLE_EVICT_MS))).unref();

@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { handleEvent, sessionCount, debugSessions, debugSession } from './engine.js';
+import { handleEvent, sessionCount, debugSessions, debugSession, restoreSessions, resetSessions, engineStats } from './engine.js';
 import { PROVIDER, MODEL, FALLBACK_MODELS, llmStats, cacheSize, debugRules, compileText, parseOutcome } from './compiler.js';
 import { VERSION, COMMIT, STARTED_AT } from './version.js';
 import { parseJson, stringify, JSON_SOURCE_ACCESS } from './num.js';
@@ -19,6 +19,8 @@ function info() {
     node: process.version,
     exact_json_numbers: JSON_SOURCE_ACCESS,
     sessions: sessionCount(),
+    memory_mb: { rss: Math.round(process.memoryUsage().rss / 1048576), heap_used: Math.round(process.memoryUsage().heapUsed / 1048576) },
+    state: engineStats(),
     debug_enabled: !!process.env.DEBUG_TOKEN,
     compile_cache_rules: cacheSize(),
     llm: {
@@ -55,6 +57,16 @@ async function handleDebug(req, res, url) {
     return d ? send(res, 200, d) : send(res, 404, { error: 'UNKNOWN_SESSION' });
   }
   if (url === '/debug/rules' && req.method === 'GET') return send(res, 200, debugRules());
+  if (url === '/debug/reset' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return send(res, 400, { error: 'MALFORMED_JSON' });
+    }
+    if (!body || (body.all !== true && !(typeof body.prefix === 'string' && body.prefix))) return send(res, 400, { error: 'MISSING_FIELD', hint: '{"prefix": "JDG-"} or {"all": true}' });
+    return send(res, 200, { removed: resetSessions(body) });
+  }
   if (url === '/debug/compile' && req.method === 'POST') {
     let body;
     try {
@@ -131,6 +143,7 @@ export function createServer() {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
   const port = Number(process.env.PORT || 8080);
+  restoreSessions(); // rebuild nights that were running before a restart
   const server = createServer();
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
