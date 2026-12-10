@@ -36,13 +36,17 @@ function payloadKey(ev) {
   return canonical(rest);
 }
 
-/** Combine the matched rules into one decision + reason codes. */
+/**
+ * Combine the matched rules into one decision + reason codes (organizer clarification, 10 Dec):
+ * the strictest decision wins (DECLINE > HOLD > APPROVE), and reason_codes come only from matched rules
+ * whose decision is that winning decision (evaluation order, de-duplicated, NONE dropped unless nothing else).
+ */
 function combine(matched, def) {
   if (!matched.length) return { decision: def.decision, reasons: [def.reason] };
   let decision = matched[0].decision;
   for (const r of matched) if (SEVERITY[r.decision] > SEVERITY[decision]) decision = r.decision;
   const reasons = [];
-  for (const r of matched) if (r.reason !== 'NONE' && !reasons.includes(r.reason)) reasons.push(r.reason);
+  for (const r of matched) if (r.decision === decision && r.reason !== 'NONE' && !reasons.includes(r.reason)) reasons.push(r.reason);
   return { decision, reasons: reasons.length ? reasons : ['NONE'] };
 }
 

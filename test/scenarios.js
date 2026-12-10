@@ -222,8 +222,9 @@ async function scenarioRuleEngine() {
   ];
   await post(start(sid, [{ account_id: 'A-1', customer_id: 'C-1', balance: 100000 }], rules));
   const r = await post(transfer(sid, 2, T(22, 10), 'A-1', 'C-1', 100, 'X-1', { memo: 'Hi' }));
-  // R-A (id order before R-B at same priority) matches via not(false); R-B false (missing); R-C false; R-D true
-  check('E order/missing/not', [r.body.decision, r.body.reason_codes, r.body.matched_rules], ['HOLD', ['CARD_TESTING', 'DORMANT_REACTIVATION'], ['R-A', 'R-D']]);
+  // R-A (id order before R-B at same priority) matches via not(false); R-B false (missing); R-C false; R-D true.
+  // reason_codes only from rules with the winning decision (HOLD), so R-D's APPROVE reason is left out.
+  check('E order/missing/not', [r.body.decision, r.body.reason_codes, r.body.matched_rules], ['HOLD', ['CARD_TESTING'], ['R-A', 'R-D']]);
   check('E facts', r.body.facts, { 'counterparty.is_new': true });
 }
 
