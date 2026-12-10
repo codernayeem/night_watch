@@ -12,7 +12,7 @@ const OPENROUTER_KEY = process.env.OPEN_ROUTER_API_KEY || process.env.OPENROUTER
 export const PROVIDER = 'openrouter';
 export const MODEL = process.env.LLM_MODEL || 'anthropic/claude-haiku-5.5';
 // OpenRouter tries these in order if the primary model errors or is rate-limited.
-const FALLBACK_MODELS = (process.env.LLM_FALLBACK_MODELS ?? 'anthropic/claude-sonnet-5.5,anthropic/claude-opus-5.5')
+export const FALLBACK_MODELS = (process.env.LLM_FALLBACK_MODELS ?? 'anthropic/claude-sonnet-5.5,anthropic/claude-opus-5.5')
   .split(',').map((s) => s.trim()).filter((s) => s && s !== MODEL);
 const EFFORT = process.env.LLM_EFFORT || 'low';
 const CONSENSUS = Math.max(1, Number(process.env.LLM_CONSENSUS || 2));
@@ -60,6 +60,10 @@ function persist(key) {
       log('cache save failed:', e.message);
     }
   }, 500);
+}
+
+export function cacheSize() {
+  return memCache.size;
 }
 
 /** Seed a known-correct compilation (used for Night 0 and tests). */
