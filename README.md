@@ -26,8 +26,6 @@ npm run scenarios                 # synthetic mechanics tests (no API key needed
 npm run replay                    # replays problem_set/Night_Watch_Night_0.json and diffs every field
 COPIES=50 npm run replay          # 50 nights in parallel (load + isolation)
 BASE_URL=https://your-host npm run replay   # same checks against the deployed service
-node test/compile-eval.js         # LLM compiler accuracy on desk-style texts (needs the API key)
-BASE_URL=https://your-host node test/e2e.js   # full black-box test of a deploy, English rules compiled by the server
 ```
 
 ## Deploy

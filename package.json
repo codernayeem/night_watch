@@ -8,8 +8,7 @@
     "start": "node src/server.js",
     "test": "node test/scenarios.js && node test/replay.js",
     "replay": "node test/replay.js",
-    "scenarios": "node test/scenarios.js",
-    "e2e": "node test/e2e.js"
+    "scenarios": "node test/scenarios.js"
   },
   "engines": {
     "node": ">=20"
