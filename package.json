@@ -1,0 +1,19 @@
+{
+  "name": "night-watch",
+  "version": "1.0.0",
+  "description": "Byte City Bank real-time fraud rule engine (RUET CSE Fest 2K27 AI Hackathon - Night Watch)",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node test/scenarios.js && node test/replay.js",
+    "replay": "node test/replay.js",
+    "scenarios": "node test/scenarios.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.19.0"
+  }
+}

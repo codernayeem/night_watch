@@ -1,0 +1,351 @@
+// Sessions, sequencing (order / duplicates / gaps) and the bank's decision pipeline.
+import { validateEvent } from './validate.js';
+import { parseTs, dhakaHourBucket } from './time.js';
+import { compileRuleset } from './compiler.js';
+import { evalCond } from './evaluator.js';
+import { makeFactResolver, MONEY_IN, MONEY_OUT } from './features.js';
+
+const COMPILE_WAIT_MS = Number(process.env.COMPILE_WAIT_MS || 6500); // how long START/UPDATE replies wait for the compile
+const START_COMPILE_DEADLINE_MS = Number(process.env.START_COMPILE_DEADLINE_MS || 14000);
+const UPDATE_COMPILE_DEADLINE_MS = Number(process.env.UPDATE_COMPILE_DEADLINE_MS || 7000);
+const SESSION_IDLE_EVICT_MS = Number(process.env.SESSION_IDLE_EVICT_MS || 3 * 3600 * 1000);
+
+const SEVERITY = { APPROVE: 0, HOLD: 1, DECLINE: 2 };
+const EMPTY_RULESET = { default: { decision: 'APPROVE', reason: 'NONE' }, rules: [], echoFacts: [] };
+
+const log = (...a) => console.log(new Date().toISOString(), '[engine]', ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export const ack = () => ({ decision: 'ACK', reason_codes: ['NONE'], matched_rules: [], actions: [] });
+const ok = (body) => ({ status: 200, body });
+const err = (status, code) => ({ status, body: { error: code } });
+
+function canonical(x) {
+  if (Array.isArray(x)) return `[${x.map(canonical).join(',')}]`;
+  if (x && typeof x === 'object') {
+    return `{${Object.keys(x).sort().map((k) => `${JSON.stringify(k)}:${canonical(x[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(x);
+}
+/** Identity of a delivery's payload. received_at is network metadata, so it is excluded. */
+function payloadKey(ev) {
+  const { received_at, ...rest } = ev; // eslint-disable-line no-unused-vars
+  return canonical(rest);
+}
+
+/** Combine the matched rules into one decision + reason codes. */
+function combine(matched, def) {
+  if (!matched.length) return { decision: def.decision, reasons: [def.reason] };
+  let decision = matched[0].decision;
+  for (const r of matched) if (SEVERITY[r.decision] > SEVERITY[decision]) decision = r.decision;
+  const reasons = [];
+  for (const r of matched) if (r.reason !== 'NONE' && !reasons.includes(r.reason)) reasons.push(r.reason);
+  return { decision, reasons: reasons.length ? reasons : ['NONE'] };
+}
+
+function withDeadline(promise, ms, fallback) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+export class Session {
+  constructor(startEv) {
+    const cfg = startEv.config;
+    this.id = startEv.session_id;
+    this.gapMs = cfg.gap_timeout_ms;
+    this.holdCap = cfg.hold_capacity_per_hour;
+    this.accounts = new Set();
+    this.available = new Map();
+    for (const a of cfg.accounts) {
+      this.accounts.add(a.account_id);
+      this.available.set(a.account_id, a.balance);
+    }
+    this.nextSeq = 1;
+    this.responses = new Map(); // seq -> { key, res }
+    this.pending = new Map(); // seq -> { ev, key, promise, resolve, wait }
+    this.history = []; // [{ e, t }] valid, processed, non-duplicate events in seq order
+    this.bySeq = new Map(); // seq -> { e, t }
+    this.frozen = new Set();
+    this.holds = new Map(); // seq -> { acct, amount, internalTo, open }
+    this.holdsPerHour = new Map();
+    this.fraudPayees = new Set();
+    this.ruleset = Promise.resolve(EMPTY_RULESET);
+    this.draining = false;
+    this.gapTimer = null;
+    this.gapTimerSeq = null;
+    this.lastActive = Date.now();
+  }
+
+  /** Accept one valid delivery; resolves with the HTTP reply once its turn has been processed. */
+  async submit(ev) {
+    this.lastActive = Date.now();
+    const key = payloadKey(ev);
+    const done = this.responses.get(ev.seq);
+    if (done) return done.key === key ? done.res : err(409, 'PAYLOAD_MISMATCH');
+    const pend = this.pending.get(ev.seq);
+    if (pend) {
+      if (pend.key !== key) return err(409, 'PAYLOAD_MISMATCH');
+      return pend.promise;
+    }
+    if (ev.seq < this.nextSeq) return err(409, 'STALE_SEQ');
+
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    const rec = { ev, key, resolve, promise: null, wait: null };
+    // The first delivery's reply waits for the compile (bounded); duplicates answer immediately.
+    rec.promise = promise.then(async (res) => {
+      if (rec.wait) await withDeadline(rec.wait, COMPILE_WAIT_MS, null);
+      return res;
+    });
+    const dupPromise = promise;
+    this.pending.set(ev.seq, { ...rec, promise: dupPromise, rec });
+    this.drain();
+    return rec.promise;
+  }
+
+  async drain() {
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      for (;;) {
+        const p = this.pending.get(this.nextSeq);
+        if (!p) break;
+        let out;
+        try {
+          out = await this.process(p.ev);
+        } catch (e) {
+          log(`session ${this.id} seq ${p.ev.seq} crashed:`, e.stack || e.message);
+          out = { res: ok(ack()) };
+        }
+        p.rec.wait = out.wait || null;
+        this.pending.delete(p.ev.seq);
+        this.responses.set(p.ev.seq, { key: p.key, res: out.res });
+        this.nextSeq = p.ev.seq + 1;
+        p.resolve(out.res);
+      }
+    } finally {
+      this.draining = false;
+    }
+    this.armGapTimer();
+  }
+
+  armGapTimer() {
+    const waiting = this.pending.size > 0 && !this.pending.has(this.nextSeq);
+    if (!waiting) {
+      if (this.gapTimer) clearTimeout(this.gapTimer);
+      this.gapTimer = null;
+      this.gapTimerSeq = null;
+      return;
+    }
+    if (this.gapTimer && this.gapTimerSeq === this.nextSeq) return; // keep the running clock
+    if (this.gapTimer) clearTimeout(this.gapTimer);
+    this.gapTimerSeq = this.nextSeq;
+    this.gapTimer = setTimeout(() => {
+      this.gapTimer = null;
+      this.gapTimerSeq = null;
+      if (this.draining) return; // drain() re-arms when it finishes
+      if (this.pending.size === 0 || this.pending.has(this.nextSeq)) {
+        this.drain();
+        return;
+      }
+      // Give up every missing seq up to the lowest one we hold.
+      const lowest = Math.min(...this.pending.keys());
+      log(`session ${this.id}: gap timeout, giving up seq ${this.nextSeq}..${lowest - 1}`);
+      this.nextSeq = lowest;
+      this.drain();
+    }, this.gapMs);
+  }
+
+  /** Process the event whose turn it is. Returns { res, wait? }. */
+  async process(ev) {
+    const t = parseTs(ev.ts);
+    let res;
+    let wait = null;
+    switch (ev.type) {
+      case 'SESSION_START':
+        this.ruleset = withDeadline(compileRuleset(ev.config.rules), START_COMPILE_DEADLINE_MS, null).then((r) => r || this.timeoutRuleset(ev.config.rules));
+        wait = this.ruleset;
+        res = ok(ack());
+        break;
+      case 'RULES_UPDATE':
+        this.ruleset = withDeadline(compileRuleset(ev.rules), UPDATE_COMPILE_DEADLINE_MS, null).then((r) => r || this.timeoutRuleset(ev.rules));
+        wait = this.ruleset;
+        res = ok(ack());
+        break;
+      case 'ANALYST_VERDICT':
+        this.applyVerdict(ev);
+        res = ok(ack());
+        break;
+      default:
+        if (MONEY_IN.has(ev.type)) res = ok(this.moneyIn(ev));
+        else if (MONEY_OUT.has(ev.type)) res = ok(await this.moneyOut(ev, t));
+        else res = ok(ack());
+    }
+    const rec = { e: ev, t };
+    this.history.push(rec);
+    this.bySeq.set(ev.seq, rec);
+    return { res, wait };
+  }
+
+  timeoutRuleset(rs) {
+    log(`session ${this.id}: ruleset ${rs?.version} compile deadline hit; using default only`);
+    return { ...EMPTY_RULESET, default: rs?.default || EMPTY_RULESET.default };
+  }
+
+  applyVerdict(ev) {
+    const ref = this.bySeq.get(ev.ref_seq);
+    if (!ref || ev.ref_seq >= ev.seq) return;
+    const hold = this.holds.get(ev.ref_seq);
+    if (hold && hold.open) {
+      hold.open = false;
+      if (ev.verdict === 'FRAUD') {
+        this.available.set(hold.acct, this.available.get(hold.acct) + hold.amount); // released
+      } else if (hold.internalTo && this.available.has(hold.internalTo)) {
+        this.available.set(hold.internalTo, this.available.get(hold.internalTo) + hold.amount); // captured
+      }
+    }
+    if (ev.verdict === 'FRAUD' && ref.e.type === 'TRANSFER') {
+      const payee = ref.e.counterparty?.account_id;
+      if (payee !== undefined && payee !== null) this.fraudPayees.add(payee);
+    }
+  }
+
+  moneyIn(ev) {
+    const acct = ev.account_id;
+    const bal = this.available.get(acct) + ev.amount;
+    this.available.set(acct, bal);
+    return {
+      decision: 'APPROVE',
+      reason_codes: ['NONE'],
+      matched_rules: [],
+      actions: [],
+      balance_after: bal,
+      explanation: `APPROVE: ${ev.type} of ${ev.amount} Taka credited to ${acct}; no rules apply to money coming in.`,
+    };
+  }
+
+  async moneyOut(ev, t) {
+    const acct = ev.account_id;
+    const amt = ev.amount;
+    const avail = this.available.get(acct);
+
+    if (this.frozen.has(acct)) {
+      return {
+        decision: 'DECLINE', reason_codes: ['ACCOUNT_FROZEN'], matched_rules: [], actions: [], balance_after: avail,
+        explanation: `DECLINE: account ${acct} is frozen.`,
+      };
+    }
+    if (avail < amt) {
+      return {
+        decision: 'DECLINE', reason_codes: ['INSUFFICIENT_FUNDS'], matched_rules: [], actions: [], balance_after: avail,
+        explanation: `DECLINE: available balance ${avail} is lower than the amount ${amt}.`,
+      };
+    }
+
+    const rs = await this.ruleset;
+    const ctx = { ev, t, history: this.history, session: this, available: avail };
+    const get = makeFactResolver(ctx);
+
+    const matched = [];
+    for (const r of rs.rules) {
+      if (!r.ok) continue;
+      if (evalCond(r.when, get)) {
+        matched.push(r);
+        if (r.stop) break;
+      }
+    }
+    let { decision, reasons } = combine(matched, rs.default);
+    let note = '';
+
+    if (decision === 'HOLD') {
+      const hb = dhakaHourBucket(t);
+      const used = this.holdsPerHour.get(hb) || 0;
+      if (used >= this.holdCap) {
+        decision = 'APPROVE';
+        reasons = ['HOLD_CAPACITY_EXCEEDED'];
+        note = ' HOLD turned into APPROVE: analyst capacity for this hour is used up.';
+      } else {
+        this.holdsPerHour.set(hb, used + 1);
+      }
+    }
+
+    let actions = [];
+    if (decision === 'DECLINE' && matched.some((r) => r.decision === 'DECLINE' && r.freeze)) {
+      actions = [{ type: 'FREEZE', account_id: acct }];
+      this.frozen.add(acct);
+    }
+
+    const internalTo = ev.type === 'TRANSFER' && ev.rail === 'INTERNAL' ? ev.counterparty?.account_id : null;
+    let bal = avail;
+    if (decision === 'APPROVE') {
+      bal = avail - amt;
+      this.available.set(acct, bal);
+      if (internalTo && this.available.has(internalTo)) {
+        this.available.set(internalTo, this.available.get(internalTo) + amt);
+        if (internalTo === acct) bal = this.available.get(acct);
+      }
+    } else if (decision === 'HOLD') {
+      bal = avail - amt;
+      this.available.set(acct, bal);
+      this.holds.set(ev.seq, { acct, amount: amt, internalTo, open: true });
+    }
+
+    const facts = {};
+    for (const f of rs.echoFacts) facts[f] = get(f);
+
+    const factStr = Object.entries(facts).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ');
+    const by = matched.length ? `by ${matched.map((r) => r.id).join(', ')}` : 'by default (no rule matched)';
+    const explanation = `${decision} ${by} (${reasons.join(', ')}); facts: ${factStr || 'none'}.${note}${actions.length ? ` Account ${acct} frozen.` : ''}`;
+
+    return {
+      decision,
+      reason_codes: reasons,
+      matched_rules: matched.map((r) => r.id),
+      actions,
+      balance_after: bal,
+      facts,
+      explanation,
+    };
+  }
+}
+
+// ---------------------------------------------------------------- entry point
+const sessions = new Map();
+
+/** Handle one parsed request body. Returns { status, body }. */
+export async function handleEvent(ev) {
+  const code = validateEvent(ev);
+  if (code) return err(400, code);
+
+  let s = sessions.get(ev.session_id);
+  if (!s) {
+    if (ev.type !== 'SESSION_START') return err(400, 'UNKNOWN_SESSION');
+    s = new Session(ev);
+    sessions.set(ev.session_id, s);
+  }
+  if (MONEY_IN.has(ev.type) || MONEY_OUT.has(ev.type)) {
+    if (!s.accounts.has(ev.account_id)) return err(400, 'UNKNOWN_ACCOUNT');
+    if (ev.type === 'TRANSFER' && ev.rail === 'INTERNAL' && !s.accounts.has(ev.counterparty.account_id)) {
+      return err(400, 'UNKNOWN_ACCOUNT');
+    }
+  }
+  return s.submit(ev);
+}
+
+export function sessionCount() {
+  return sessions.size;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of sessions) {
+    if (now - s.lastActive > SESSION_IDLE_EVICT_MS && s.pending.size === 0) sessions.delete(id);
+  }
+}, 10 * 60 * 1000).unref();
