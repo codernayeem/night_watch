@@ -118,7 +118,7 @@ export function parseOutcome(text) {
   if (/no[\s-]+fraud[\s-]+reason/i.test(t)) reasons.add('NONE');
   const reason = reasons.size === 1 ? [...reasons][0] : null;
 
-  const freeze = /\bfreez(e|es|ing)\b|\bfrozen\b/i.test(t);
+  const freeze = /\bfreez(e|es|ing)\b/i.test(t); // RL: freeze is said as "freeze the account"; "frozen" is only ever a condition
 
   const stopYes = /\bfurther rules?\b/i.test(t);
   const stopNo = /\b(check|checking|evaluate|evaluating)\s+the\s+rest\b|\bkeep\s+checking\b/i.test(t);
@@ -160,9 +160,9 @@ function collectValues(c, nums, strs) {
 
 // Words a text must contain for a feature family to be plausible (catches count/sum/max/"counting this one" swaps).
 const FEATURE_CUES = [
-  [/^f\.(out_sum_\d+m|out_sum_30m_inc|out_new_sum_90m|cust_amt_60m)$/, /\b(total|totals|sum|add(s|ed)? up|altogether|combined|in all|together|comes? to|worth)\b/i],
+  [/^f\.(out_sum_\d+m|out_sum_30m_inc|out_new_sum_90m|cust_amt_60m)$/, /\b(total|totals|sum|add(s|ed)? up|altogether|combined|in all|comes? to|came to|amount(s|ed)? to|worth)\b/i],
   [/^f\.(card_max_\d+m|cash_max_45m|tr_max_60m)$/, /\b(largest|biggest|highest|greatest|maximum|max|most|top)\b/i],
-  [/^f\.(out_sum_30m_inc|agents_90m|cp_senders_30m|senders_15m|senders_to_cp_60m|card_max_120m)$/, /\b(counting|including|includes|included|plus|along with|together with|as well as)\b[^.;]{0,30}\b(this|current)\b|\bthis (one|payment|transfer|event|cash-out|card payment)\b[^.;]{0,20}\b(included|counts|too|also)\b/i],
+  [/^f\.(out_sum_30m_inc|agents_90m|cp_senders_30m|senders_15m|senders_to_cp_60m|card_max_120m)$/, /\b(counting|including|includes|included|plus|along with|together with|as well as)\b[^.;]{0,30}\b(this|current)\b|\b(this|current) (one|payment|transfer|event|cash-out|card payment)\b[^.;]{0,20}\b(included|counts|count|too|also)\b|\bincluding (it|this)\b/i],
 ];
 function cuesOk(text, compiled) {
   const plain = stripQuotedKeep(text);
@@ -175,10 +175,10 @@ function cuesOk(text, compiled) {
 // Deterministic repair of the one confusion seen in testing: outgoing-payment COUNT vs SUM with the same window.
 // Only fires when the wording is unambiguous (count words and no sum words, or the reverse).
 const SUM_CUE = FEATURE_CUES[0][1];
-const COUNT_CUE = /\b(number of|how many|times)\b|\b\d+ or more (earlier )?outgoing payments?\b|\bat least \d+ (earlier )?outgoing payments?\b/i;
+const COUNT_CUE = /\b(number of|how many|count of)\b|\b(at least|more than|less than|fewer than|no more than) \d+ (earlier )?outgoing payments?\b|\b\d+ or (more|less|fewer) (earlier )?outgoing payments?\b|\b\d+ (earlier )?outgoing payments?\b/i;
 const COUNT_OF = { 10: 'f.out_count_10m', 15: 'f.out_count_15m', 20: 'f.out_count_20m', 25: 'f.out_count_25m', 30: 'f.out_count_30m', 60: 'f.out_cnt_60m' };
 const SUM_OF = { 15: 'f.out_sum_15m', 30: 'f.out_sum_30m', 60: 'f.out_sum_60m', 90: 'f.out_sum_90m' };
-function repairCountSum(text, when) {
+export function repairCountSum(text, when) {
   const plain = stripQuotedKeep(text);
   const sumWords = SUM_CUE.test(plain);
   const countWords = COUNT_CUE.test(plain);
@@ -350,7 +350,7 @@ async function compileOnce(text, outcome) {
     when: repairCountSum(text, raw.when),
     decision: outcome.decision ?? (DECISIONS.has(raw.decision) ? raw.decision : null),
     reason: outcome.reason ?? (REASONS.has(raw.reason) ? raw.reason : null),
-    freeze: outcome.freeze || raw.freeze === true,
+    freeze: outcome.freeze, // only the rule's own wording (freeze/frozen) can freeze; an LLM-invented freeze is ignored
     stop: outcome.stop ?? (typeof raw.stop === 'boolean' ? raw.stop : null),
   };
   if (!compiled.decision || !compiled.reason || compiled.stop === null) throw new Error('incomplete outcome');
@@ -474,7 +474,7 @@ export function compileRuleset(ruleset) {
   const def = rs.default && typeof rs.default === 'object' ? rs.default : { decision: 'APPROVE', reason: 'NONE' };
   const rules = enabledRules(rs).map((r) => ({
     id: String(r.id),
-    priority: Number.isFinite(r.priority) ? r.priority : 0,
+    priority: isNum(r.priority) ? r.priority : 0,
     text: r.text,
     ok: false,
     when: { any: [] },
@@ -483,7 +483,7 @@ export function compileRuleset(ruleset) {
     freeze: false,
     stop: false,
   }));
-  rules.sort((a, b) => a.priority - b.priority || cmpCodePoints(a.id, b.id));
+  rules.sort((a, b) => (a.priority < b.priority ? -1 : a.priority > b.priority ? 1 : 0) || cmpCodePoints(a.id, b.id));
 
   const live = {
     version: rs.version,
